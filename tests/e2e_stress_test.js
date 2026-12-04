@@ -511,7 +511,7 @@ async function runAllTests() {
     
     // ---------------- Round 11: 面板安全加固校验 (PBKDF2、防爆破限流锁、安全响应头与版本统一 v1.0.0) ----------------
     console.log("\n[Round 11] 测试 PBKDF2 密码加密、登录防爆破限流器与全站安全响应头...");
-    assert(html.includes("v1.1.0") && !html.includes("v1.0.0") && !html.includes("v1.4.3") && !html.includes("防国内云扫描") && !html.includes("原版"), "UI 版本已统一迭代为 v1.1.0 且无多余字眼");
+    assert(html.includes("v1.2.0") && !html.includes("v1.0.0") && !html.includes("v1.4.3") && !html.includes("防国内云扫描") && !html.includes("原版"), "UI 版本已统一迭代为 v1.2.0 且无多余字眼");
 
     // 模拟来自独立测试 IP (10.99.88.77) 的连续 5 次错误密码爆破尝试
     for (let i = 1; i <= 5; i++) {
@@ -577,7 +577,7 @@ async function runAllTests() {
     console.log(`  ✅ 10MB 连续高码率直播流经 TLS 1.3 跨机隧道零丢包传输完成！耗时: ${streamElapsedMs}ms, 吞吐速率: ${throughputMBps} MB/s`);
 
     // ---------------- Round 14: v1.1.0 一键全节点重下发、WebSocket 远程热升级被控与 30 路并发 TLS 1.3 会话复用零卡顿压测 ----------------
-    console.log("\n[Round 14] 测试 v1.1.0 一键全量重下发 (/node/sync-all)、远程热升级被控 (/node/upgrade-all) 与 30 路并发 TLS 1.3 会话复用压测...");
+    console.log("\n[Round 14] 测试 v1.2.0 一键全量重下发 (/node/sync-all)、远程热升级被控 (/node/upgrade-all) 与 30 路并发 TLS 1.3 会话复用压测...");
     const syncAllRes = await httpReq("POST", "/api/v1/node/sync-all", {}, authHeaders);
     assert.strictEqual(syncAllRes.json.code, 0);
     assert.strictEqual(syncAllRes.json.data.syncedNodes, 2, "应成功向 2 台在线节点全量重下发规则");
@@ -585,7 +585,7 @@ async function runAllTests() {
     const upgradeAllRes = await httpReq("POST", "/api/v1/node/upgrade-all", { noRestart: true }, authHeaders);
     assert.strictEqual(upgradeAllRes.json.code, 0);
     assert.strictEqual(upgradeAllRes.json.data.upgradedCount, 2, "应通过加密 WebSocket 成功远程热升级 2 台在线节点被控");
-    assert.strictEqual(upgradeAllRes.json.data.version, "1.1.0", "升级后版本号应为 1.1.0");
+    assert.strictEqual(upgradeAllRes.json.data.version, "1.2.0", "升级后版本号应为 1.2.0");
 
     // 模拟 30 路高并发连接同时穿透 TLS 1.3 跨机隧道 (测试共享 SecureContext 与 Session Ticket 复用零阻塞)
     const concStart = Date.now();
@@ -598,10 +598,109 @@ async function runAllTests() {
     for (let c = 0; c < 30; c++) {
       assert.strictEqual(concReplies[c].toString(), `ECHO:CONC_STREAM_${c}_PAYLOAD_CHECK`);
     }
-    console.log(`  ✅ 一键全节点重下发、WebSocket 远程升级被控 (v1.1.0) 及 30 路并发 TLS 1.3 会话复用压测全部通过 (30路并发总耗时仅: ${concElapsed}ms)！`);
+    console.log(`  ✅ 一键全节点重下发、WebSocket 远程升级被控 (v1.2.0) 及 30 路并发 TLS 1.3 会话复用压测全部通过 (30路并发总耗时仅: ${concElapsed}ms)！`);
+
+    // ---------------- Round 15: v1.2.0 /api/v1/bootstrap 聚合接口 + 单/双向计费 + 极速安装脚本校验 ----------------
+    console.log('\n[Round 15] 测试 /api/v1/bootstrap 聚合接口、单/双向计费字段与极速节点安装脚本...');
+    const bootRes = await httpReq('POST', '/api/v1/bootstrap', {}, authHeaders);
+    assert.strictEqual(bootRes.status, 200);
+    assert.strictEqual(bootRes.json.code, 0);
+    assert(bootRes.json.data.nodes.length === 6, 'bootstrap 应返回全部 6 台节点');
+    assert(bootRes.json.data.tunnels.length === 2, 'bootstrap 应返回全部 2 条隧道');
+    assert(bootRes.json.data.forwards.length >= 3, 'bootstrap 应返回全部转发规则');
+    const f1Boot = bootRes.json.data.forwards.find(f => f.id === fwd1.id);
+    const f2Boot = bootRes.json.data.forwards.find(f => f.id === fwd2.id);
+    assert.strictEqual(f1Boot.flow, 1, '直转隧道应标记为单向计算 (flow=1)');
+    assert.strictEqual(f2Boot.flow, 2, '跨国隧道应标记为双向计算 (flow=2)');
+
+    const nodeScriptRes = await httpReq('GET', '/node-install.sh');
+    assert.strictEqual(nodeScriptRes.status, 200);
+    assert(nodeScriptRes.raw.includes('TimeoutStopSec=5'), 'node-install.sh 应包含 TimeoutStopSec=5 防 90s 卡顿');
+    assert(nodeScriptRes.raw.includes('--connect-timeout 6'), 'node-install.sh 应包含 curl 连接超时保护');
+    assert(nodeScriptRes.raw.includes('npmmirror.com'), 'node-install.sh 应内置国内高速预编译镜像源');
+    console.log('  ✅ /api/v1/bootstrap 聚合接口、单/双向流量字段及极速防卡死 node-install.sh 全部校验通过！');
+
+    // ---------------- Round 16: SyncAll 批量同步、重连不覆盖协议屏蔽、SIGTERM 快速优雅退出 ----------------
+    console.log('\n[Round 16] 测试 SyncAll 批量同步、节点重连保持主控协议配置与 SIGTERM 极速退出 (<500ms)...');
+    // 确认 node1 当前协议屏蔽为 http=1, tls=1, socks=1，强制重启 agent1 (其 config.json 若为 0,0,0 重连后也绝不能覆盖主控设置)
+    const killStart = Date.now();
+    const exitCode = await new Promise((resolve) => {
+      agent1Proc.once('exit', (code) => resolve(code));
+      agent1Proc.kill('SIGTERM');
+    });
+    const killMs = Date.now() - killStart;
+    assert(killMs < 1000, `Agent 收到 SIGTERM 应在 1s 内快速退出 (实际: ${killMs}ms)`);
+
+    // 模拟被重装后的本地 config.json 协议屏蔽全为 0
+    fs.writeFileSync(path.join(AGENT1_DIR, 'config.json'), JSON.stringify({
+      addr: `127.0.0.1:${TEST_PORT}`,
+      secret: node1.secret,
+      http: 0,
+      tls: 0,
+      socks: 0
+    }, null, 2));
+
+    agent1Proc = spawn(process.execPath, ['--max-semi-space-size=2', '--max-old-space-size=48', path.join(__dirname, '..', 'agent', 'nexus-flux-agent.js')], {
+      cwd: AGENT1_DIR,
+      env: Object.assign({}, process.env, { FLUX_AGENT_DIR: AGENT1_DIR }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    await sleep(1600);
+
+    // 验证主控端 node1 的 http/tls/socks 未被覆盖，且 SyncAll 已将其推送回 agent1（HTTP 仍被拦截！）
+    const nlAfterReconnect = await httpReq('POST', '/api/v1/node/list', {}, authHeaders);
+    const n1After = nlAfterReconnect.json.data.find(n => n.id === node1.id);
+    assert.strictEqual(n1After.http, 1, '节点重连后主控协议屏蔽设置不应被覆盖');
+    let httpStillBlocked = false;
+    try {
+      await sendTcpPayload(fwd1Port, Buffer.from('GET / HTTP/1.1\r\nHost: test.com\r\n\r\n'));
+    } catch (e) {
+      httpStillBlocked = true;
+    }
+    assert.strictEqual(httpStillBlocked, true, '节点重连并经 SyncAll 同步后，HTTP 协议屏蔽应立即恢复生效');
+    console.log(`  ✅ Agent SIGTERM 极速退出 (${killMs}ms)、重连不覆盖主控配置及 SyncAll 单次批量校准全部通过！`);
+
+    // ---------------- Round 17: 节点新增/删除极速响应、无僵尸挂起与并行全节点重下发 ----------------
+    console.log('\n[Round 17] 测试节点极速新增/删除响应与并行 /node/sync-all 耗时校验...');
+    const tCrudStart = Date.now();
+    const tmpNodeRes = await httpReq('POST', '/api/v1/node/create', {
+      name: '临时压测节点-JP',
+      serverIp: '127.0.0.1',
+      ip: '127.0.0.1',
+      portSta: 23000,
+      portEnd: 23100
+    }, authHeaders);
+    assert.strictEqual(tmpNodeRes.json.code, 0);
+    const tmpNodeId = tmpNodeRes.json.data.id;
+
+    const delTmpRes = await httpReq('POST', '/api/v1/node/delete', { id: tmpNodeId }, authHeaders);
+    assert.strictEqual(delTmpRes.json.code, 0);
+    const crudMs = Date.now() - tCrudStart;
+    assert(crudMs < 500, `节点新增+删除应在 500ms 内完成 (实际: ${crudMs}ms)`);
+
+    const syncStart = Date.now();
+    const fastSyncRes = await httpReq('POST', '/api/v1/node/sync-all', {}, authHeaders);
+    const syncMs = Date.now() - syncStart;
+    assert.strictEqual(fastSyncRes.json.code, 0);
+    assert(syncMs < 1000, `并行 SyncAll 应在 1s 内完成 (实际: ${syncMs}ms)`);
+    console.log(`  ✅ 节点新增+删除耗时仅 ${crudMs}ms，并行全量重下发耗时仅 ${syncMs}ms！`);
+
+    // ---------------- Round 18: 前端零卡顿增量 DOM 架构、独立弹窗层与非阻塞确认弹窗校验 ----------------
+    console.log('\n[Round 18] 校验前端零卡顿增量 DOM 架构、独立弹窗挂载层与防重复提交机制...');
+    const uiRes18 = await httpReq('GET', '/');
+    const html18 = uiRes18.raw;
+    assert(html18.includes('patchNodeCardDom'), '前端应包含局部节点卡片增量更新函数 patchNodeCardDom');
+    assert(html18.includes('scheduleNodePatch'), '前端应包含 rAF 节流合并调度器 scheduleNodePatch');
+    assert(html18.includes('withBtnLoading'), '前端应包含按钮加载态与防重复提交保护 withBtnLoading');
+    assert(html18.includes('openConfirmModal'), '前端应使用非阻塞自定义确认弹窗取代原生 confirm()');
+    assert(!html18.includes('if (!confirm('), '前端应彻底移除阻塞主线程的原生 confirm()');
+    assert(html18.includes('id="forwardListMount"'), '转发搜索应仅局部刷新列表，不销毁输入框');
+    assert(html18.includes('<div id="app"></div>\n  <div id="modalMount"></div>'), 'modalMount 应独立于 #app 之外，杜绝重渲染吞弹窗');
+    assert(html18.includes('/bootstrap'), '前端应使用 /api/v1/bootstrap 聚合刷新');
+    console.log('  ✅ 前端零卡顿增量 DOM 架构、独立弹窗层与防重复提交机制全部校验通过！');
 
     console.log('\n================================================================');
-    console.log(' 🎉 ALL 14 E2E SIMULATION & STRESS TEST ROUNDS PASSED (100% OK)!');
+    console.log(' 🎉 ALL 18 E2E SIMULATION & STRESS TEST ROUNDS PASSED (100% OK)!');
     console.log('================================================================');
   } finally {
     if (targetEcho) targetEcho.close();

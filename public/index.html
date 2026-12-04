@@ -305,6 +305,7 @@
       white-space: nowrap;
     }
     .btn:active { transform: scale(0.98); }
+    .btn:disabled, .btn.is-loading { opacity: 0.65; cursor: not-allowed; pointer-events: none; }
     .btn-primary { background: var(--primary); color: #ffffff; }
     .btn-primary:hover { background: var(--primary-hover); }
     .btn-soft-blue { background: var(--primary-soft); color: var(--primary-text); }
@@ -897,6 +898,7 @@
 <body>
   <div id="toastArea" class="toast-container"></div>
   <div id="app"></div>
+  <div id="modalMount"></div>
 
   <script>
     const state = {
@@ -973,19 +975,87 @@
         .replace(/"/g, '&quot;');
     }
 
-    async function apiPost(path, data = {}) {
+    async function apiPost(path, data = {}, timeoutMs = 15000) {
       const headers = { 'Content-Type': 'application/json' };
       if (state.token) headers['Authorization'] = state.token;
-      const resp = await fetch('/api/v1' + path, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(data)
-      });
-      if (resp.status === 401) {
-        logout();
-        throw new Error('Unauthorized');
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const resp = await fetch('/api/v1' + path, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(data),
+          signal: controller ? controller.signal : undefined
+        });
+        if (resp.status === 401) {
+          logout();
+          throw new Error('Unauthorized');
+        }
+        return await resp.json();
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('请求超时，请检查主控或节点网络状态');
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      return await resp.json();
+    }
+
+    async function withBtnLoading(btn, loadingText, asyncFn) {
+      if (btn && btn.disabled) return;
+      const origHtml = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.classList.add('is-loading');
+        if (loadingText) btn.textContent = loadingText;
+      }
+      try {
+        return await asyncFn();
+      } finally {
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.classList.remove('is-loading');
+          btn.innerHTML = origHtml;
+        }
+      }
+    }
+
+    let confirmModalCallback = null;
+    function openConfirmModal(title, message, onConfirm, confirmBtnText = '确定', isDanger = true) {
+      confirmModalCallback = onConfirm;
+      const mount = document.getElementById('modalMount');
+      mount.innerHTML = `
+        <div class="modal-backdrop" onclick="if(event.target===this)closeModal()">
+          <div class="modal-panel" style="max-width:410px">
+            <div class="modal-header">
+              <h3 class="modal-title">${escapeHtml(title)}</h3>
+              <button class="modal-close" onclick="closeModal()">×</button>
+            </div>
+            <div style="font-size:13.5px;color:var(--text-secondary);line-height:1.6">${escapeHtml(message)}</div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-ghost" onclick="closeModal()">取消</button>
+              <button type="button" id="confirmModalOkBtn" class="btn ${isDanger ? 'btn-soft-pink' : 'btn-primary'}" onclick="executeConfirmModal(this)">${escapeHtml(confirmBtnText)}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    async function executeConfirmModal(btn) {
+      const cb = confirmModalCallback;
+      confirmModalCallback = null;
+      if (typeof cb !== 'function') {
+        closeModal();
+        return;
+      }
+      await withBtnLoading(btn, '处理中...', async () => {
+        try {
+          await cb();
+        } finally {
+          closeModal();
+        }
+      });
     }
 
     function copyText(text, label = '地址') {
@@ -1038,7 +1108,79 @@
       renderApp();
     }
 
-    // ======================= WebSocket 实时监控 =======================
+    // ======================= WebSocket 实时监控（零闪烁局部 DOM 增量更新） =======================
+    const pendingNodePatchIds = new Set();
+    let patchRafScheduled = false;
+    let wsReconnectDelay = 1500;
+    let wsReconnectTimer = null;
+    let isRefreshingData = false;
+
+    function scheduleNodePatch(nodeId) {
+      pendingNodePatchIds.add(Number(nodeId));
+      if (patchRafScheduled) return;
+      patchRafScheduled = true;
+      const flush = () => {
+        patchRafScheduled = false;
+        const ids = Array.from(pendingNodePatchIds);
+        pendingNodePatchIds.clear();
+        if (state.activeTab === 'node') {
+          for (const id of ids) patchNodeCardDom(id);
+        } else if (state.activeTab === 'dashboard') {
+          const el = document.getElementById('dashOnlineNodesText');
+          if (el) {
+            const onlineCount = state.nodes.filter(n => Number(n.status) === 1).length;
+            el.textContent = `在线节点: ${onlineCount} / ${state.nodes.length}`;
+          }
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(flush);
+      } else {
+        setTimeout(flush, 16);
+      }
+    }
+
+    function patchNodeCardDom(nodeId) {
+      const card = document.querySelector(`.node-card[data-node-id="${nodeId}"]`);
+      const node = state.nodes.find(n => Number(n.id) === Number(nodeId));
+      if (!card || !node) return;
+      const online = Number(node.status) === 1;
+      const sys = node.systemInfo || {};
+      const cpu = online && sys.cpuUsage !== undefined ? Number(sys.cpuUsage).toFixed(1) + '%' : '-';
+      const mem = online && sys.memoryUsage !== undefined ? Number(sys.memoryUsage).toFixed(1) + '%' : '-';
+      const cpuPct = online && sys.cpuUsage ? Math.min(100, Number(sys.cpuUsage)) : 0;
+      const memPct = online && sys.memoryUsage ? Math.min(100, Number(sys.memoryUsage)) : 0;
+      const upSpeed = online && sys.uploadSpeed !== undefined ? formatSpeed(sys.uploadSpeed) : '-';
+      const downSpeed = online && sys.downloadSpeed !== undefined ? formatSpeed(sys.downloadSpeed) : '-';
+      const upTraffic = online && sys.uploadTraffic !== undefined ? formatBytes(sys.uploadTraffic) : '-';
+      const downTraffic = online && sys.downloadTraffic !== undefined ? formatBytes(sys.downloadTraffic) : '-';
+      const uptimeStr = online && sys.uptime ? formatUptime(sys.uptime) : '-';
+
+      const setTxt = (field, val) => {
+        const el = card.querySelector(`[data-field="${field}"]`);
+        if (el && el.textContent !== val) el.textContent = val;
+      };
+      const statusEl = card.querySelector('[data-field="status"]');
+      if (statusEl) {
+        const nextText = online ? '在线' : '离线';
+        const nextCls = `badge ${online ? 'badge-green' : 'badge-pink'}`;
+        if (statusEl.textContent !== nextText) statusEl.textContent = nextText;
+        if (statusEl.className !== nextCls) statusEl.className = nextCls;
+      }
+      setTxt('version', String(node.version || '1.2.0'));
+      setTxt('uptime', uptimeStr);
+      setTxt('cpu-text', cpu);
+      setTxt('mem-text', mem);
+      setTxt('up-speed', upSpeed);
+      setTxt('down-speed', downSpeed);
+      setTxt('up-traffic', upTraffic);
+      setTxt('down-traffic', downTraffic);
+      const cpuBar = card.querySelector('[data-field="cpu-bar"]');
+      if (cpuBar) cpuBar.style.width = cpuPct + '%';
+      const memBar = card.querySelector('[data-field="mem-bar"]');
+      if (memBar) memBar.style.width = memPct + '%';
+    }
+
     function initRealtimeWs() {
       if (!state.token || state.ws) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1046,6 +1188,9 @@
       try {
         const ws = new WebSocket(wsUrl);
         state.ws = ws;
+        ws.onopen = () => {
+          wsReconnectDelay = 1500;
+        };
         ws.onmessage = (evt) => {
           try {
             const msg = JSON.parse(evt.data);
@@ -1054,9 +1199,7 @@
             if (!targetNode) return;
             if (msg.type === 'status') {
               targetNode.status = Number(msg.data) === 1 ? 1 : 0;
-              if ((state.activeTab === 'node' || state.activeTab === 'dashboard') && !document.querySelector('.modal-backdrop')) {
-                renderApp();
-              }
+              scheduleNodePatch(nodeId);
             } else if (msg.type === 'info') {
               const info = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
               const now = Date.now();
@@ -1082,41 +1225,66 @@
                 downloadSpeed: downSpeed,
                 ts: now
               };
-              if (state.activeTab === 'node' && !document.querySelector('.modal-backdrop')) {
-                renderApp();
-              }
+              scheduleNodePatch(nodeId);
             }
           } catch (e) {}
         };
         ws.onclose = () => {
-          state.ws = null;
-          if (state.token) setTimeout(initRealtimeWs, 4000);
+          if (state.ws === ws) state.ws = null;
+          if (state.token && !wsReconnectTimer) {
+            wsReconnectTimer = setTimeout(() => {
+              wsReconnectTimer = null;
+              initRealtimeWs();
+            }, wsReconnectDelay);
+            wsReconnectDelay = Math.min(8000, Math.round(wsReconnectDelay * 1.5));
+          }
         };
       } catch (e) {}
     }
 
-    async function refreshActiveTabData() {
-      if (!state.token) return;
+    function getNodeStructureKey(nodes) {
+      return (nodes || []).map(n => `${n.id}|${n.name}|${n.serverIp}|${n.ip}|${n.portSta}|${n.portEnd}`).join(';');
+    }
+
+    async function refreshActiveTabData(isBackgroundPoll = false) {
+      if (!state.token || isRefreshingData) return;
+      isRefreshingData = true;
       try {
-        const [cfgRes, pkgRes, nodeRes, tunRes, fwdRes, limRes] = await Promise.all([
-          apiPost('/config/list'),
-          apiPost('/user/package'),
-          apiPost('/node/list'),
-          apiPost('/tunnel/list'),
-          apiPost('/forward/list'),
-          apiPost('/speed-limit/list')
-        ]);
-        if (cfgRes.code === 0 && cfgRes.data) {
-          state.configs = Object.assign(state.configs, cfgRes.data);
-          document.title = state.configs.app_name || 'Nexus-Flux';
+        const prevNodeKey = getNodeStructureKey(state.nodes);
+        const bootRes = await apiPost('/bootstrap', {}, 12000);
+        if (bootRes && bootRes.code === 0 && bootRes.data) {
+          const d = bootRes.data;
+          if (d.configs) {
+            state.configs = Object.assign(state.configs, d.configs);
+            document.title = state.configs.app_name || 'Nexus-Flux';
+          }
+          if (d.dashboard) state.dashboard = Object.assign(state.dashboard, d.dashboard);
+          if (Array.isArray(d.nodes)) state.nodes = d.nodes;
+          if (Array.isArray(d.tunnels)) state.tunnels = d.tunnels;
+          if (Array.isArray(d.forwards)) state.forwards = d.forwards;
+          if (Array.isArray(d.speedLimits)) state.speedLimits = d.speedLimits;
         }
-        if (pkgRes.code === 0 && pkgRes.data) state.dashboard = Object.assign(state.dashboard, pkgRes.data);
-        if (nodeRes.code === 0 && Array.isArray(nodeRes.data)) state.nodes = nodeRes.data;
-        if (tunRes.code === 0 && Array.isArray(tunRes.data)) state.tunnels = tunRes.data;
-        if (fwdRes.code === 0 && Array.isArray(fwdRes.data)) state.forwards = fwdRes.data;
-        if (limRes.code === 0 && Array.isArray(limRes.data)) state.speedLimits = limRes.data;
-        if (!document.querySelector('.modal-backdrop')) renderApp();
-      } catch (e) {}
+        if (isBackgroundPoll) {
+          // 后台轮询：绝不粗暴重建正在操作的 DOM，节点页仅做局部数值刷新，配置页与弹窗开启时不打断用户输入
+          if (document.querySelector('.modal-backdrop')) return;
+          if (state.activeTab === 'config') return;
+          if (state.activeTab === 'node' && prevNodeKey === getNodeStructureKey(state.nodes) && document.querySelector('.node-grid')) {
+            for (const n of state.nodes) patchNodeCardDom(n.id);
+            return;
+          }
+          if (state.activeTab === 'forward') {
+            const mount = document.getElementById('forwardListMount');
+            if (mount) {
+              mount.innerHTML = renderForwardListHtml();
+              return;
+            }
+          }
+        }
+        renderApp();
+      } catch (e) {
+      } finally {
+        isRefreshingData = false;
+      }
     }
 
     // ======================= 主界面渲染 =======================
@@ -1139,7 +1307,7 @@
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L2 21h20L12 2zm0 5.8L17.5 18h-11L12 7.8z"/></svg>
                   <span>${appName}</span>
                 </div>
-                <div class="brand-ver">v1.1.0</div>
+                <div class="brand-ver">v1.2.0</div>
               </div>
             </div>
             <nav class="nav-list">
@@ -1173,7 +1341,6 @@
             </main>
           </div>
         </div>
-        <div id="modalMount"></div>
       `;
     }
 
@@ -1190,7 +1357,7 @@
               <div class="login-logo-mark">▲</div>
               <div>
                 <div style="font-size:18px;font-weight:800">${escapeHtml(state.configs.app_name || 'Nexus-Flux')}</div>
-                <div style="font-size:12px;color:var(--text-muted)">v1.1.0</div>
+                <div style="font-size:12px;color:var(--text-muted)">v1.2.0</div>
               </div>
             </div>
             <form onsubmit="handleLoginSubmit(event)">
@@ -1295,7 +1462,7 @@
               <span class="dash-stat-icon badge-purple">↓</span>
             </div>
             <div class="dash-stat-val">无限制</div>
-            <div class="dash-stat-foot"><span>在线节点: ${state.nodes.filter(n => Number(n.status) === 1).length} / ${state.nodes.length}</span></div>
+            <div class="dash-stat-foot"><span id="dashOnlineNodesText">在线节点: ${state.nodes.filter(n => Number(n.status) === 1).length} / ${state.nodes.length}</span></div>
           </div>
 
           <div class="dash-stat-card">
@@ -1338,7 +1505,7 @@
                 ${g.forwards.map(f => {
                   const firstInIp = String(f.inIp || '').split(/[\n,]+/)[0] || '0.0.0.0';
                   const entryAddr = `${firstInIp}:${f.inPort}`;
-                  const billable = (Number(f.outFlow) || 0) + (Number(f.inFlow) || 0);
+                  const billable = Number(f.flow) === 1 ? (Number(f.outFlow) || 0) : ((Number(f.outFlow) || 0) + (Number(f.inFlow) || 0));
                   return `
                     <div class="dash-fwd-box">
                       <div style="font-weight:700;margin-bottom:10px;font-size:13.5px">${escapeHtml(f.name)}</div>
@@ -1442,17 +1609,47 @@
       `;
     }
 
-    async function resetAllTraffic() {
-      if (!confirm('确认清零所有转发的累计流量统计吗？')) return;
-      const res = await apiPost('/user/reset', { id: 1, type: 0 });
-      if (res.code === 0) {
-        showToast('流量统计已清零', 'success');
-        refreshActiveTabData();
-      }
+    function resetAllTraffic() {
+      openConfirmModal('清零流量统计', '确认清零所有转发的累计流量统计吗？此操作不可撤销。', async () => {
+        const res = await apiPost('/user/reset', { id: 1, type: 0 });
+        if (res.code === 0) {
+          showToast('流量统计已清零', 'success');
+          await refreshActiveTabData();
+        } else {
+          showToast(res.msg || '操作失败', 'error');
+        }
+      }, '确认清零', true);
     }
 
     // ======================= 2. 转发管理 =======================
+    function handleForwardSearch(val) {
+      state.searchQuery = val;
+      const mount = document.getElementById('forwardListMount');
+      if (mount) mount.innerHTML = renderForwardListHtml();
+    }
+
     function renderForwardTab() {
+      return `
+        <div class="page-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;flex:1;max-width:320px">
+            <input id="fwdSearchInput" class="input" style="padding:7px 12px" placeholder="🔍 搜索转发名称 / 端口 / 地址..." value="${escapeHtml(state.searchQuery)}" oninput="handleForwardSearch(this.value)" />
+          </div>
+          <div class="page-toolbar-right">
+            <button class="btn btn-ghost" onclick="toggleForwardViewMode()" title="切换卡片/列表视图">⊞</button>
+            <button class="btn btn-soft-amber" onclick="syncAllNodesNow(this)" title="一键向所有在线节点重新下发并校准全部规则">⚡ 重新下发</button>
+            <label class="btn btn-soft-amber" style="cursor:pointer">
+              导入
+              <input type="file" accept=".json,.sql" style="display:none" onchange="handleImportBackupFile(event)" />
+            </label>
+            <button class="btn btn-soft-green" onclick="handleExportBackup(this)">导出</button>
+            <button class="btn btn-soft-blue" onclick="openForwardModal()">新增</button>
+          </div>
+        </div>
+        <div id="forwardListMount">${renderForwardListHtml()}</div>
+      `;
+    }
+
+    function renderForwardListHtml() {
       const q = (state.searchQuery || '').toLowerCase();
       const filtered = state.forwards.filter(f => {
         if (!q) return true;
@@ -1465,22 +1662,6 @@
       const stratMap = { fifo: '主备', round: '轮询', rand: '随机', hash: '哈希' };
 
       return `
-        <div class="page-toolbar">
-          <div style="display:flex;align-items:center;gap:10px;flex:1;max-width:320px">
-            <input class="input" style="padding:7px 12px" placeholder="🔍 搜索转发名称 / 端口 / 地址..." value="${escapeHtml(state.searchQuery)}" oninput="state.searchQuery=this.value;renderApp()" />
-          </div>
-          <div class="page-toolbar-right">
-            <button class="btn btn-ghost" onclick="toggleForwardViewMode()" title="切换卡片/列表视图">⊞</button>
-            <button class="btn btn-soft-amber" onclick="syncAllNodesNow()" title="一键向所有在线节点重新下发并校准全部规则">⚡ 重新下发</button>
-            <label class="btn btn-soft-amber" style="cursor:pointer">
-              导入
-              <input type="file" accept=".json,.sql" style="display:none" onchange="handleImportBackupFile(event)" />
-            </label>
-            <button class="btn btn-soft-green" onclick="handleExportBackup()">导出</button>
-            <button class="btn btn-soft-blue" onclick="openForwardModal()">新增</button>
-          </div>
-        </div>
-
         ${filtered.length === 0 ? `
           <div class="empty-state">
             <div style="font-weight:700;font-size:15px;margin-bottom:6px">暂无转发数据</div>
@@ -1590,7 +1771,7 @@
         <div class="page-toolbar">
           <div></div>
           <div class="page-toolbar-right">
-            <button class="btn btn-soft-amber" onclick="syncAllNodesNow()" title="一键向所有在线节点重新下发并校准全部隧道与转发规则">⚡ 重新下发</button>
+            <button class="btn btn-soft-amber" onclick="syncAllNodesNow(this)" title="一键向所有在线节点重新下发并校准全部隧道与转发规则">⚡ 重新下发</button>
             <button class="btn btn-soft-blue" onclick="openTunnelModal()">新增</button>
           </div>
         </div>
@@ -1658,8 +1839,8 @@
         <div class="page-toolbar">
           <div></div>
           <div class="page-toolbar-right">
-            <button class="btn btn-soft-green" onclick="upgradeAllNodesNow()" title="通过加密通道一键升级所有在线节点被控至 v1.1.0 并同步规则">🚀 一键升级节点 (v1.1.0)</button>
-            <button class="btn btn-soft-amber" onclick="syncAllNodesNow()" title="一键重新下发全部规则至在线节点">⚡ 重新下发</button>
+            <button class="btn btn-soft-green" onclick="upgradeAllNodesNow(this)" title="通过加密通道一键升级所有在线节点被控至 v1.2.0 并同步规则">🚀 一键升级节点 (v1.2.0)</button>
+            <button class="btn btn-soft-amber" onclick="syncAllNodesNow(this)" title="一键重新下发全部规则至在线节点">⚡ 重新下发</button>
             <button class="btn btn-soft-blue" onclick="openNodeModal()">新增</button>
           </div>
         </div>
@@ -1692,55 +1873,55 @@
       const firstInIp = String(node.ip || node.serverIp || '').split(/[\n,]+/)[0] || '-';
 
       return `
-        <div class="node-card">
+        <div class="node-card" data-node-id="${node.id}">
           <div class="item-card-head">
             <div>
               <div class="item-card-title">${escapeHtml(node.name)}</div>
               <div class="item-card-sub">${escapeHtml(node.serverIp)}</div>
             </div>
-            <span class="badge ${online ? 'badge-green' : 'badge-pink'}">${online ? '在线' : '离线'}</span>
+            <span data-field="status" class="badge ${online ? 'badge-green' : 'badge-pink'}">${online ? '在线' : '离线'}</span>
           </div>
 
           <div class="kv-row"><span>入口IP</span><span class="kv-val" title="${escapeHtml(node.ip)}">${escapeHtml(firstInIp)}</span></div>
           <div class="kv-row"><span>端口</span><span class="kv-val">${node.portSta || 1000}-${node.portEnd || 65535}</span></div>
-          <div class="kv-row"><span>版本</span><span class="kv-val">${escapeHtml(node.version || '1.1.0')}</span></div>
-          <div class="kv-row"><span>开机时间</span><span class="kv-val">${uptimeStr}</span></div>
+          <div class="kv-row"><span>版本</span><span data-field="version" class="kv-val">${escapeHtml(node.version || '1.2.0')}</span></div>
+          <div class="kv-row"><span>开机时间</span><span data-field="uptime" class="kv-val">${uptimeStr}</span></div>
 
           <div class="meter-grid">
             <div>
-              <div class="meter-head"><span>CPU</span><span>${cpu}</span></div>
-              <div class="progress-track"><div class="progress-bar" style="width:${cpuPct}%"></div></div>
+              <div class="meter-head"><span>CPU</span><span data-field="cpu-text">${cpu}</span></div>
+              <div class="progress-track"><div data-field="cpu-bar" class="progress-bar" style="width:${cpuPct}%"></div></div>
             </div>
             <div>
-              <div class="meter-head"><span>内存</span><span>${mem}</span></div>
-              <div class="progress-track"><div class="progress-bar" style="width:${memPct}%"></div></div>
+              <div class="meter-head"><span>内存</span><span data-field="mem-text">${mem}</span></div>
+              <div class="progress-track"><div data-field="mem-bar" class="progress-bar" style="width:${memPct}%"></div></div>
             </div>
           </div>
 
           <div class="speed-grid">
             <div class="speed-box">
               <div class="speed-box-label">上传</div>
-              <div class="speed-box-val">${upSpeed}</div>
+              <div data-field="up-speed" class="speed-box-val">${upSpeed}</div>
             </div>
             <div class="speed-box">
               <div class="speed-box-label">下载</div>
-              <div class="speed-box-val">${downSpeed}</div>
+              <div data-field="down-speed" class="speed-box-val">${downSpeed}</div>
             </div>
           </div>
 
           <div class="speed-grid">
             <div class="flow-box-up">
               <div style="font-size:10.5px;opacity:.85">↑ 上行流量</div>
-              <div style="margin-top:2px">${upTraffic}</div>
+              <div data-field="up-traffic" style="margin-top:2px">${upTraffic}</div>
             </div>
             <div class="flow-box-down">
               <div style="font-size:10.5px;opacity:.85">↓ 下行流量</div>
-              <div style="margin-top:2px">${downTraffic}</div>
+              <div data-field="down-traffic" style="margin-top:2px">${downTraffic}</div>
             </div>
           </div>
 
           <div class="card-btn-row-3">
-            <button class="btn btn-soft-green" onclick="openInstallCommandModal(${node.id})">安装</button>
+            <button class="btn btn-soft-green" onclick="openInstallCommandModal(${node.id}, this)">安装</button>
             <button class="btn btn-soft-blue" onclick="openNodeModal(${node.id})">编辑</button>
             <button class="btn btn-soft-pink" onclick="handleDeleteNode(${node.id})">删除</button>
           </div>
@@ -1931,44 +2112,63 @@
 
     async function submitNodeForm(e, editId) {
       e.preventDefault();
-      const name = document.getElementById('nodeName').value.trim();
-      const serverIp = document.getElementById('nodeServerIp').value.trim();
-      const ip = document.getElementById('nodeInIp').value.trim() || serverIp;
-      const portSta = Number(document.getElementById('nodePortSta').value) || 1000;
-      const portEnd = Number(document.getElementById('nodePortEnd').value) || 65535;
-      const http = document.getElementById('nodeHttp').checked ? 1 : 0;
-      const tls = document.getElementById('nodeTls').checked ? 1 : 0;
-      const socks = document.getElementById('nodeSocks').checked ? 1 : 0;
+      const submitBtn = e.submitter || (e.target && e.target.querySelector('button[type="submit"]'));
+      await withBtnLoading(submitBtn, '保存中...', async () => {
+        const name = document.getElementById('nodeName').value.trim();
+        const serverIp = document.getElementById('nodeServerIp').value.trim();
+        const ip = document.getElementById('nodeInIp').value.trim() || serverIp;
+        const portSta = Number(document.getElementById('nodePortSta').value) || 1000;
+        const portEnd = Number(document.getElementById('nodePortEnd').value) || 65535;
+        const http = document.getElementById('nodeHttp').checked ? 1 : 0;
+        const tls = document.getElementById('nodeTls').checked ? 1 : 0;
+        const socks = document.getElementById('nodeSocks').checked ? 1 : 0;
 
-      const res = await apiPost(editId ? '/node/update' : '/node/create', {
-        id: editId, name, serverIp, ip, portSta, portEnd, http, tls, socks
+        try {
+          const res = await apiPost(editId ? '/node/update' : '/node/create', {
+            id: editId, name, serverIp, ip, portSta, portEnd, http, tls, socks
+          });
+          if (res.code === 0) {
+            showToast(res.msg || '保存成功', 'success');
+            closeModal();
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '操作失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '网络请求失败', 'error');
+        }
       });
-      if (res.code === 0) {
-        showToast(res.msg || '保存成功', 'success');
-        closeModal();
-        await refreshActiveTabData();
-      } else {
-        showToast(res.msg || '操作失败', 'error');
-      }
     }
 
-    async function handleDeleteNode(id) {
+    function handleDeleteNode(id) {
       const node = state.nodes.find(n => Number(n.id) === Number(id));
-      if (!confirm(`确认删除节点「${node ? node.name : id}」吗？`)) return;
-      const res = await apiPost('/node/delete', { id });
-      if (res.code === 0) {
-        showToast('节点已删除', 'success');
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '删除失败', 'error');
-      }
+      openConfirmModal('删除节点', `确认删除节点「${node ? node.name : id}」吗？`, async () => {
+        try {
+          const res = await apiPost('/node/delete', { id });
+          if (res.code === 0) {
+            showToast('节点已删除', 'success');
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '删除失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '删除请求失败', 'error');
+        }
+      }, '确认删除', true);
     }
 
-    async function openInstallCommandModal(nodeId) {
+    async function openInstallCommandModal(nodeId, btn) {
       const node = state.nodes.find(n => Number(n.id) === Number(nodeId));
-      const res = await apiPost('/node/install', { id: nodeId });
-      if (res.code !== 0 || !res.data) {
-        showToast(res.msg || '获取安装命令失败', 'error');
+      let res;
+      await withBtnLoading(btn, '获取中...', async () => {
+        try {
+          res = await apiPost('/node/install', { id: nodeId });
+        } catch (err) {
+          showToast(err.message || '获取安装命令失败', 'error');
+        }
+      });
+      if (!res || res.code !== 0 || !res.data) {
+        if (res && res.msg) showToast(res.msg, 'error');
         return;
       }
       const cmd = typeof res.data === 'string' ? res.data : (res.data.defaultCommand || res.data.lightCommand || '');
@@ -2100,38 +2300,51 @@
 
     async function submitTunnelForm(e, editId) {
       e.preventDefault();
-      const payload = {
-        id: editId,
-        name: document.getElementById('tunName').value.trim(),
-        type: Number(document.getElementById('tunType').value),
-        flow: Number(document.getElementById('tunFlow').value),
-        trafficRatio: Number(document.getElementById('tunRatio').value) || 1.0,
-        inNodeId: Number(document.getElementById('tunInNode').value),
-        tcpListenAddr: document.getElementById('tunTcpAddr').value.trim() || '[::]',
-        udpListenAddr: document.getElementById('tunUdpAddr').value.trim() || '[::]',
-        interfaceName: document.getElementById('tunInterface').value.trim(),
-        protocol: document.getElementById('tunProtocol').value,
-        outNodeId: Number(document.getElementById('tunOutNode').value) || null
-      };
-      const res = await apiPost(editId ? '/tunnel/update' : '/tunnel/create', payload);
-      if (res.code === 0) {
-        showToast(res.msg || '隧道已保存', 'success');
-        closeModal();
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '保存失败', 'error');
-      }
+      const submitBtn = e.submitter || (e.target && e.target.querySelector('button[type="submit"]'));
+      await withBtnLoading(submitBtn, '保存中...', async () => {
+        const payload = {
+          id: editId,
+          name: document.getElementById('tunName').value.trim(),
+          type: Number(document.getElementById('tunType').value),
+          flow: Number(document.getElementById('tunFlow').value),
+          trafficRatio: Number(document.getElementById('tunRatio').value) || 1.0,
+          inNodeId: Number(document.getElementById('tunInNode').value),
+          tcpListenAddr: document.getElementById('tunTcpAddr').value.trim() || '[::]',
+          udpListenAddr: document.getElementById('tunUdpAddr').value.trim() || '[::]',
+          interfaceName: document.getElementById('tunInterface').value.trim(),
+          protocol: document.getElementById('tunProtocol').value,
+          outNodeId: Number(document.getElementById('tunOutNode').value) || null
+        };
+        try {
+          const res = await apiPost(editId ? '/tunnel/update' : '/tunnel/create', payload);
+          if (res.code === 0) {
+            showToast(res.msg || '隧道已保存', 'success');
+            closeModal();
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '保存失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '保存请求失败', 'error');
+        }
+      });
     }
 
-    async function handleDeleteTunnel(id) {
-      if (!confirm('确认删除该隧道吗？')) return;
-      const res = await apiPost('/tunnel/delete', { id });
-      if (res.code === 0) {
-        showToast('隧道已删除', 'success');
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '删除失败', 'error');
-      }
+    function handleDeleteTunnel(id) {
+      const tun = state.tunnels.find(t => Number(t.id) === Number(id));
+      openConfirmModal('删除隧道', `确认删除隧道「${tun ? tun.name : id}」吗？`, async () => {
+        try {
+          const res = await apiPost('/tunnel/delete', { id });
+          if (res.code === 0) {
+            showToast('隧道已删除', 'success');
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '删除失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '删除请求失败', 'error');
+        }
+      }, '确认删除', true);
     }
 
     async function handleDiagnoseTunnel(tunnelId) {
@@ -2223,93 +2436,113 @@
 
     async function submitForwardForm(e, editId) {
       e.preventDefault();
-      const inPortVal = document.getElementById('fwdInPort').value.trim();
-      const speedIdVal = document.getElementById('fwdSpeedId').value;
-      const payload = {
-        id: editId,
-        name: document.getElementById('fwdName').value.trim(),
-        tunnelId: Number(document.getElementById('fwdTunnelId').value),
-        inPort: inPortVal ? Number(inPortVal) : null,
-        remoteAddr: document.getElementById('fwdRemoteAddr').value.trim(),
-        strategy: document.getElementById('fwdStrategy').value,
-        speedId: speedIdVal ? Number(speedIdVal) : null,
-        interfaceName: document.getElementById('fwdInterface').value.trim()
-      };
-      const res = await apiPost(editId ? '/forward/update' : '/forward/create', payload);
-      if (res.code === 0) {
-        showToast(res.msg || '保存成功', 'success');
-        closeModal();
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '保存失败', 'error');
-      }
+      const submitBtn = e.submitter || (e.target && e.target.querySelector('button[type="submit"]'));
+      await withBtnLoading(submitBtn, '下发中...', async () => {
+        const inPortVal = document.getElementById('fwdInPort').value.trim();
+        const speedIdVal = document.getElementById('fwdSpeedId').value;
+        const payload = {
+          id: editId,
+          name: document.getElementById('fwdName').value.trim(),
+          tunnelId: Number(document.getElementById('fwdTunnelId').value),
+          inPort: inPortVal ? Number(inPortVal) : null,
+          remoteAddr: document.getElementById('fwdRemoteAddr').value.trim(),
+          strategy: document.getElementById('fwdStrategy').value,
+          speedId: speedIdVal ? Number(speedIdVal) : null,
+          interfaceName: document.getElementById('fwdInterface').value.trim()
+        };
+        try {
+          const res = await apiPost(editId ? '/forward/update' : '/forward/create', payload);
+          if (res.code === 0) {
+            showToast(res.msg || '保存成功', 'success');
+            closeModal();
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '保存失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '保存请求失败', 'error');
+        }
+      });
     }
 
     async function toggleForwardStatus(id, enabled) {
-      const res = await apiPost(enabled ? '/forward/resume' : '/forward/pause', { id });
-      if (res.code === 0) {
-        showToast(enabled ? '转发已开启' : '转发已暂停', 'success');
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '状态更新失败', 'error');
-        refreshActiveTabData();
+      try {
+        const res = await apiPost(enabled ? '/forward/resume' : '/forward/pause', { id });
+        if (res.code === 0) {
+          showToast(enabled ? '转发已开启' : '转发已暂停', 'success');
+        } else {
+          showToast(res.msg || '状态更新失败', 'error');
+        }
+      } catch (err) {
+        showToast(err.message || '状态更新超时', 'error');
       }
+      await refreshActiveTabData();
     }
 
-    async function handleResetSingleFlow(id) {
-      if (!confirm('确认清零该条转发的流量统计吗？')) return;
-      const res = await apiPost('/forward/reset-flow', { id });
-      if (res.code === 0) {
-        showToast('流量已清零', 'success');
-        refreshActiveTabData();
-      }
+    function handleResetSingleFlow(id) {
+      openConfirmModal('清零单条流量', '确认清零该条转发的流量统计吗？', async () => {
+        const res = await apiPost('/forward/reset-flow', { id });
+        if (res.code === 0) {
+          showToast('流量已清零', 'success');
+          await refreshActiveTabData();
+        }
+      }, '确认清零', true);
     }
 
-    async function handleDeleteForward(id) {
-      if (!confirm('确认删除该转发规则吗？')) return;
-      const res = await apiPost('/forward/delete', { id });
-      if (res.code === 0) {
-        showToast('转发已删除', 'success');
-        refreshActiveTabData();
-      } else {
-        if (confirm(`常规删除提示: ${res.msg}\n是否强制删除？`)) {
-          const fRes = await apiPost('/forward/force-delete', { id });
-          if (fRes.code === 0) {
-            showToast('已强制删除', 'success');
-            refreshActiveTabData();
+    function handleDeleteForward(id) {
+      const fwd = state.forwards.find(f => Number(f.id) === Number(id));
+      openConfirmModal('删除转发规则', `确认删除转发「${fwd ? fwd.name : id}」吗？`, async () => {
+        try {
+          const res = await apiPost('/forward/delete', { id });
+          if (res.code === 0) {
+            showToast('转发已删除', 'success');
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '常规删除失败，尝试强制删除...', 'error');
+            const fRes = await apiPost('/forward/force-delete', { id });
+            if (fRes.code === 0) {
+              showToast('已强制删除', 'success');
+              await refreshActiveTabData();
+            }
           }
+        } catch (err) {
+          showToast(err.message || '删除请求失败', 'error');
         }
-      }
+      }, '确认删除', true);
     }
 
-    async function syncAllNodesNow() {
-      showToast('正在向全部在线节点重新下发并校准规则...', 'info');
-      try {
-        const res = await apiPost('/node/sync-all', {});
-        if (res.code === 0) {
-          showToast(res.msg || '全部在线节点规则已重新下发', 'success');
-          refreshActiveTabData();
-        } else {
-          showToast(res.msg || '重下发失败', 'error');
+    async function syncAllNodesNow(btn) {
+      await withBtnLoading(btn, '⚡ 下发中...', async () => {
+        showToast('正在向全部在线节点并行重新下发规则...', 'info');
+        try {
+          const res = await apiPost('/node/sync-all', {}, 20000);
+          if (res.code === 0) {
+            showToast(res.msg || '全部在线节点规则已重新下发', 'success');
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '重下发失败', 'error');
+          }
+        } catch (e) {
+          showToast(e.message || '网络请求失败', 'error');
         }
-      } catch (e) {
-        showToast('网络请求失败', 'error');
-      }
+      });
     }
 
-    async function upgradeAllNodesNow() {
-      showToast('正在向在线节点推送 v1.1.0 被控内核并同步规则...', 'info');
-      try {
-        const res = await apiPost('/node/upgrade-all', {});
-        if (res.code === 0) {
-          showToast(res.msg || '节点升级指令已下发', 'success');
-          setTimeout(() => refreshActiveTabData(), 1800);
-        } else {
-          showToast(res.msg || '节点升级失败', 'error');
+    async function upgradeAllNodesNow(btn) {
+      await withBtnLoading(btn, '🚀 升级中...', async () => {
+        showToast('正在向在线节点并行推送 v1.2.0 被控内核...', 'info');
+        try {
+          const res = await apiPost('/node/upgrade-all', {}, 25000);
+          if (res.code === 0) {
+            showToast(res.msg || '节点升级指令已下发', 'success');
+            setTimeout(() => refreshActiveTabData(), 2000);
+          } else {
+            showToast(res.msg || '节点升级失败', 'error');
+          }
+        } catch (e) {
+          showToast(e.message || '网络请求失败', 'error');
         }
-      } catch (e) {
-        showToast('网络请求失败', 'error');
-      }
+      });
     }
 
     async function handleDiagnoseForward(forwardId) {
@@ -2479,33 +2712,42 @@
 
     async function submitLimitForm(e, editId) {
       e.preventDefault();
-      const tunnelId = Number(document.getElementById('limTunnelId').value);
-      const tun = state.tunnels.find(t => Number(t.id) === tunnelId);
-      const res = await apiPost(editId ? '/speed-limit/update' : '/speed-limit/create', {
-        id: editId,
-        name: document.getElementById('limName').value.trim(),
-        speed: Number(document.getElementById('limSpeed').value) || 100,
-        tunnelId,
-        tunnelName: tun ? tun.name : ''
+      const submitBtn = e.submitter || (e.target && e.target.querySelector('button[type="submit"]'));
+      await withBtnLoading(submitBtn, '保存中...', async () => {
+        const tunnelId = Number(document.getElementById('limTunnelId').value);
+        const tun = state.tunnels.find(t => Number(t.id) === tunnelId);
+        try {
+          const res = await apiPost(editId ? '/speed-limit/update' : '/speed-limit/create', {
+            id: editId,
+            name: document.getElementById('limName').value.trim(),
+            speed: Number(document.getElementById('limSpeed').value) || 100,
+            tunnelId,
+            tunnelName: tun ? tun.name : ''
+          });
+          if (res.code === 0) {
+            showToast('限速规则已保存', 'success');
+            closeModal();
+            await refreshActiveTabData();
+          } else {
+            showToast(res.msg || '保存失败', 'error');
+          }
+        } catch (err) {
+          showToast(err.message || '保存失败', 'error');
+        }
       });
-      if (res.code === 0) {
-        showToast('限速规则已保存', 'success');
-        closeModal();
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '保存失败', 'error');
-      }
     }
 
-    async function handleDeleteLimit(id) {
-      if (!confirm('确认删除该限速规则吗？')) return;
-      const res = await apiPost('/speed-limit/delete', { id });
-      if (res.code === 0) {
-        showToast('限速规则已删除', 'success');
-        refreshActiveTabData();
-      } else {
-        showToast(res.msg || '删除失败', 'error');
-      }
+    function handleDeleteLimit(id) {
+      const lim = state.speedLimits.find(s => Number(s.id) === Number(id));
+      openConfirmModal('删除限速规则', `确认删除限速规则「${lim ? lim.name : id}」吗？`, async () => {
+        const res = await apiPost('/speed-limit/delete', { id });
+        if (res.code === 0) {
+          showToast('限速规则已删除', 'success');
+          await refreshActiveTabData();
+        } else {
+          showToast(res.msg || '删除失败', 'error');
+        }
+      }, '确认删除', true);
     }
 
     async function submitSiteConfig(e) {
@@ -2625,13 +2867,19 @@
     renderApp();
     if (state.token) {
       initRealtimeWs();
-      refreshActiveTabData();
-      setInterval(() => {
-        if (state.token && !document.querySelector('.modal-backdrop')) {
-          refreshActiveTabData();
-        }
-      }, 6000);
+      refreshActiveTabData(false);
     }
+    setInterval(() => {
+      if (state.token && !document.hidden && !document.querySelector('.modal-backdrop')) {
+        refreshActiveTabData(true);
+      }
+    }, 10000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.token) {
+        if (!state.ws) initRealtimeWs();
+        if (!document.querySelector('.modal-backdrop')) refreshActiveTabData(true);
+      }
+    });
   </script>
 </body>
 </html>

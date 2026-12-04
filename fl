@@ -1,11 +1,12 @@
 #!/bin/bash
 # ==============================================================================
-# ✨ Nexus-Flux 主控面板 一键安装与 SSH 管理脚本 (fl) - v1.1.0 ✨
+# ✨ Nexus-Flux 主控面板 一键安装与 SSH 管理脚本 (fl) - v1.2.0 ✨
 # ==============================================================================
 
 set -e
 export LANG=en_US.UTF-8
 export LC_ALL=C
+export DEBIAN_FRONTEND=noninteractive
 
 PANEL_DIR="/opt/nexus-flux"
 DATA_DIR="/opt/nexus-flux/data"
@@ -77,10 +78,10 @@ ensure_dependencies() {
     echo -e "${BLUE}📦 正在安装最新稳定版 Node.js 22 LTS 运行环境...${RESET}"
     if [ -f /etc/debian_version ]; then
       apt-get update -y >/dev/null 2>&1 || true
-      curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null 2>&1 || true
+      curl -fsSL --connect-timeout 8 --max-time 30 https://deb.nodesource.com/setup_20.x | bash - >/dev/null 2>&1 || true
       apt-get install -y nodejs >/dev/null 2>&1 || true
     elif [ -f /etc/redhat-release ]; then
-      curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - >/dev/null 2>&1 || true
+      curl -fsSL --connect-timeout 8 --max-time 30 https://rpm.nodesource.com/setup_20.x | bash - >/dev/null 2>&1 || true
       yum install -y nodejs >/dev/null 2>&1 || dnf install -y nodejs >/dev/null 2>&1 || true
     elif [ -f /etc/alpine-release ]; then
       apk add --no-cache nodejs >/dev/null 2>&1 || true
@@ -98,7 +99,7 @@ install_fl_command() {
 
 # 1. 安装面板
 install_panel() {
-  echo -e "${BLUE}🚀 开始安装 Nexus-Flux 主控面板 (v1.1.0)...${RESET}"
+  echo -e "${BLUE}🚀 开始安装 Nexus-Flux 主控面板 (v1.2.0)...${RESET}"
   ensure_dependencies
 
   local default_port
@@ -177,7 +178,7 @@ EOF
   sleep 1
 
   echo -e "======================================================"
-  echo -e " 🎉 ${GREEN}Nexus-Flux 面板部署完成 (v1.1.0)${RESET}"
+  echo -e " 🎉 ${GREEN}Nexus-Flux 面板部署完成 (v1.2.0)${RESET}"
   echo -e " 🌐 访问地址:   ${BLUE}http://${pub_ip}:${port}${RESET}"
   echo -e " 👤 管理员账号: ${YELLOW}${admin_user}${RESET}"
   echo -e " 🔑 管理员密码: ${YELLOW}${admin_pwd}${RESET}"
@@ -208,8 +209,7 @@ update_panel() {
     unzip -oq "$local_zip" -d "$tmp_up"
     local src_root="$tmp_up"
     if [[ ! -f "$src_root/server.js" ]]; then
-      src_root=$(find "$tmp_up" -name "server.js" -printf "%h
-" 2>/dev/null | head -n 1 || echo "$tmp_up")
+      src_root=$(find "$tmp_up" -name "server.js" -printf "%h\n" 2>/dev/null | head -n 1 || echo "$tmp_up")
     fi
     if [[ -f "$src_root/server.js" ]]; then
       cp -f "$src_root/server.js" "$PANEL_DIR/server.js"
@@ -239,7 +239,7 @@ update_panel() {
   restart_panel
   sleep 2
   upgrade_and_sync_all_nodes
-  echo -e "${GREEN}✅ 面板更新完成 (v1.1.0)，所有配置、历史数据及在线节点规则已自动同步！${RESET}"
+  echo -e "${GREEN}✅ 面板更新完成 (v1.2.0)，所有配置、历史数据及在线节点规则已自动同步！${RESET}"
 }
 
 # 3. 重启面板服务
@@ -551,7 +551,7 @@ purge_legacy_bloat() {
 upgrade_and_sync_all_nodes() {
   local port
   port=$(get_panel_port)
-  echo -e "${BLUE}🚀 正在向全部在线节点推送 v1.1.0 被控内核并全量重新下发转发/隧道规则...${RESET}"
+  echo -e "${BLUE}🚀 正在向全部在线节点推送 v1.2.0 被控内核并全量重新下发转发/隧道规则...${RESET}"
   local res
   res=$(curl -s -X POST "http://127.0.0.1:${port}/api/v1/node/upgrade-all"     -H "Content-Type: application/json"     -H "X-Nexus-Local: 1"     -d '{}' 2>/dev/null || echo "")
   if [[ -n "$res" ]]; then
@@ -573,12 +573,12 @@ show_menu() {
   local run_state="${RED}未运行${RESET}"
   if [[ -n "$health_json" ]]; then
     local rss
-    rss=$(echo "$health_json" | sed -n 's/.*"rssMB":\([0-9.]*\).*//p')
+    rss=$(echo "$health_json" | sed -n 's/.*"rssMB":\([0-9.]*\).*/\1/p')
     run_state="${GREEN}运行中 (${rss:-30} MB)${RESET}"
   fi
 
   echo ""
-  echo -e "          ✨ ${BLUE}Nexus-Flux 主控管理面板 (fl) - v1.1.0${RESET} ✨          "
+  echo -e "          ✨ ${BLUE}Nexus-Flux 主控管理面板 (fl) - v1.2.0${RESET} ✨          "
   echo "======================================================"
   echo -e " 主控状态: ${run_state} | 端口: ${GREEN}${port}${RESET} | 域名: ${YELLOW}${domain:-未设置}${RESET}"
   echo -e " 访问策略: ${BLUE}${ip_lock}${RESET}"

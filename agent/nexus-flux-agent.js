@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Nexus-Flux · 节点转发与隧道服务程序 (Node Agent)
- * Version: 1.1.0
+ * Version: 1.2.0
  */
 
 'use strict';
@@ -18,7 +18,7 @@ const os = require('os');
 const url = require('url');
 
 process.title = 'nexus-netd';
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.2.0';
 
 const RELAY_TLS_KEY = `-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiX6yxZvTOJclOPxf
@@ -219,10 +219,34 @@ function getGostStateObject() {
   };
 }
 
-function saveGostJsonState() {
+let saveGostTimer = null;
+let saveGostDirty = false;
+
+function flushGostJsonStateSync() {
+  if (saveGostTimer) {
+    clearTimeout(saveGostTimer);
+    saveGostTimer = null;
+  }
+  saveGostDirty = false;
   try {
-    fs.writeFileSync(GOST_JSON_PATH, JSON.stringify(getGostStateObject(), null, 2), 'utf8');
+    const tmp = GOST_JSON_PATH + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(getGostStateObject(), null, 2), 'utf8');
+    fs.renameSync(tmp, GOST_JSON_PATH);
   } catch (e) {}
+}
+
+function saveGostJsonState(immediate = false) {
+  if (immediate) {
+    flushGostJsonStateSync();
+    return;
+  }
+  saveGostDirty = true;
+  if (saveGostTimer) return;
+  saveGostTimer = setTimeout(() => {
+    saveGostTimer = null;
+    if (saveGostDirty) flushGostJsonStateSync();
+  }, 300);
+  if (saveGostTimer.unref) saveGostTimer.unref();
 }
 
 function parseBindAddr(addrStr) {
@@ -400,7 +424,14 @@ function dialChainHop(chainName, callback) {
 function startServiceInstance(serviceConfig) {
   const name = String(serviceConfig.name || '').trim();
   if (!name) throw new Error('service name is required');
-  if (activeServices.has(name)) {
+  const existingEntry = activeServices.get(name);
+  if (existingEntry) {
+    try {
+      if (JSON.stringify(existingEntry.config) === JSON.stringify(serviceConfig)) {
+        existingEntry.paused = false;
+        return;
+      }
+    } catch (e) {}
     stopServiceInstance(name);
   }
 
@@ -493,6 +524,10 @@ function startServiceInstance(serviceConfig) {
       return;
     }
     tuneTcpSocket(rawClientSock);
+    // 防止慢速端口扫描或空闲未发首包的连接长期占用句柄
+    rawClientSock.setTimeout(30000, () => {
+      try { rawClientSock.destroy(); } catch (e) {}
+    });
 
     let upstreamSock = null;
 
@@ -530,16 +565,26 @@ function startServiceInstance(serviceConfig) {
         rawClientSock.setTimeout(180000, () => { activeClientStream.destroy(); upstreamSock.destroy(); });
         upstreamSock.setTimeout(180000, () => { upstreamSock.destroy(); activeClientStream.destroy(); });
 
-        const limiterObj = serviceConfig.limiter ? limiters.get(String(serviceConfig.limiter)) : null;
-        const maxBytesPerSec = limiterObj ? limiterObj.bytesPerSec : 0;
-        let windowStart = Date.now();
-        let windowBytes = 0;
+        const getMaxBytesPerSec = () => {
+          if (!serviceConfig.limiter) return 0;
+          const obj = limiters.get(String(serviceConfig.limiter));
+          return obj ? obj.bytesPerSec : 0;
+        };
+        let upWinStart = Date.now();
+        let upWinBytes = 0;
+        let downWinStart = Date.now();
+        let downWinBytes = 0;
+        let clientBackpressure = false;
+        let clientRatePaused = false;
+        let upstreamBackpressure = false;
+        let upstreamRatePaused = false;
 
         let initialBackpressure = false;
         for (const chunk of pendingChunks) {
           recordTraffic(name, chunk.length, 0);
           if (!upstreamSock.write(chunk)) {
             initialBackpressure = true;
+            clientBackpressure = true;
           }
         }
         pendingChunks.length = 0;
@@ -548,42 +593,72 @@ function startServiceInstance(serviceConfig) {
           recordTraffic(name, chunk.length, 0);
           if (upstreamSock.destroyed) return;
 
-          if (maxBytesPerSec > 0) {
-            const now = Date.now();
-            if (now - windowStart >= 1000) {
-              windowStart = now;
-              windowBytes = 0;
-            }
-            windowBytes += chunk.length;
-            if (windowBytes > maxBytesPerSec) {
-              activeClientStream.pause();
-              setTimeout(() => {
-                if (!activeClientStream.destroyed) activeClientStream.resume();
-              }, 80);
-            }
+          const flushed = upstreamSock.write(chunk);
+          if (!flushed) {
+            clientBackpressure = true;
+            activeClientStream.pause();
           }
 
-          const flushed = upstreamSock.write(chunk);
-          if (!flushed && maxBytesPerSec === 0) {
-            activeClientStream.pause();
+          const maxBytesPerSec = getMaxBytesPerSec();
+          if (maxBytesPerSec > 0) {
+            const now = Date.now();
+            if (now - upWinStart >= 1000) {
+              upWinStart = now;
+              upWinBytes = 0;
+            }
+            upWinBytes += chunk.length;
+            if (upWinBytes > maxBytesPerSec && !clientRatePaused) {
+              clientRatePaused = true;
+              activeClientStream.pause();
+              const delayMs = Math.min(250, Math.max(40, Math.ceil(((upWinBytes - maxBytesPerSec) / maxBytesPerSec) * 1000)));
+              const t = setTimeout(() => {
+                clientRatePaused = false;
+                if (!clientBackpressure && !activeClientStream.destroyed) activeClientStream.resume();
+              }, delayMs);
+              if (t.unref) t.unref();
+            }
           }
         });
 
         upstreamSock.on('drain', () => {
-          if (!activeClientStream.destroyed) activeClientStream.resume();
+          clientBackpressure = false;
+          if (!clientRatePaused && !activeClientStream.destroyed) activeClientStream.resume();
         });
 
         upstreamSock.on('data', (chunk) => {
           recordTraffic(name, 0, chunk.length);
           if (activeClientStream.destroyed) return;
+
           const flushed = activeClientStream.write(chunk);
           if (!flushed) {
+            upstreamBackpressure = true;
             upstreamSock.pause();
+          }
+
+          const maxBytesPerSec = getMaxBytesPerSec();
+          if (maxBytesPerSec > 0) {
+            const now = Date.now();
+            if (now - downWinStart >= 1000) {
+              downWinStart = now;
+              downWinBytes = 0;
+            }
+            downWinBytes += chunk.length;
+            if (downWinBytes > maxBytesPerSec && !upstreamRatePaused) {
+              upstreamRatePaused = true;
+              upstreamSock.pause();
+              const delayMs = Math.min(250, Math.max(40, Math.ceil(((downWinBytes - maxBytesPerSec) / maxBytesPerSec) * 1000)));
+              const t = setTimeout(() => {
+                upstreamRatePaused = false;
+                if (!upstreamBackpressure && !upstreamSock.destroyed) upstreamSock.resume();
+              }, delayMs);
+              if (t.unref) t.unref();
+            }
           }
         });
 
         activeClientStream.on('drain', () => {
-          if (!upstreamSock.destroyed) upstreamSock.resume();
+          upstreamBackpressure = false;
+          if (!upstreamRatePaused && !upstreamSock.destroyed) upstreamSock.resume();
         });
 
         // 优雅半关闭 (Half-Close) + 闭环生命周期销毁，杜绝半开僵尸连接堆积
@@ -724,21 +799,31 @@ function sampleMemoryUsage() {
 }
 
 function sampleNetworkBytes() {
-  let rx = 0;
-  let tx = 0;
+  let physRx = 0, physTx = 0, physCount = 0;
+  let allRx = 0, allTx = 0;
   try {
     if (fs.existsSync('/proc/net/dev')) {
       const lines = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2);
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('lo:')) continue;
-        const parts = trimmed.replace(':', ' ').trim().split(/\s+/);
-        rx += Number(parts[1]) || 0;
-        tx += Number(parts[9]) || 0;
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx === -1) continue;
+        const iface = trimmed.slice(0, colonIdx).trim();
+        const parts = trimmed.slice(colonIdx + 1).trim().split(/\s+/);
+        const r = Number(parts[0]) || 0;
+        const t = Number(parts[8]) || 0;
+        allRx += r;
+        allTx += t;
+        if (!/^(docker|veth|br-|virbr|cni|flannel|kube|wg|tun|tap)/i.test(iface)) {
+          physRx += r;
+          physTx += t;
+          physCount++;
+        }
       }
     }
   } catch (e) {}
-  return { bytes_received: rx, bytes_transmitted: tx };
+  return physCount > 0 ? { bytes_received: physRx, bytes_transmitted: physTx } : { bytes_received: allRx, bytes_transmitted: allTx };
 }
 
 function collectSystemInfo() {
@@ -924,6 +1009,54 @@ async function handleMasterCommand(cmd) {
         response.data = await executeTcpPing(data || {});
         break;
       }
+      case 'SyncAll': {
+        if (data && typeof data === 'object') {
+          if (data.protocol && typeof data.protocol === 'object') {
+            if (data.protocol.http !== undefined) localConfig.http = Number(data.protocol.http) ? 1 : 0;
+            if (data.protocol.tls !== undefined) localConfig.tls = Number(data.protocol.tls) ? 1 : 0;
+            if (data.protocol.socks !== undefined) localConfig.socks = Number(data.protocol.socks) ? 1 : 0;
+            saveLocalConfig();
+          }
+          if (Array.isArray(data.limiters)) {
+            if (data.prune) limiters.clear();
+            for (const limCfg of data.limiters) {
+              if (limCfg && limCfg.name) {
+                limiters.set(String(limCfg.name).trim(), {
+                  bytesPerSec: parseLimiterBytesPerSec(limCfg),
+                  config: limCfg
+                });
+              }
+            }
+          }
+          if (Array.isArray(data.chains)) {
+            if (data.prune) chains.clear();
+            for (const chainCfg of data.chains) {
+              if (chainCfg && chainCfg.name) {
+                chains.set(String(chainCfg.name).trim(), chainCfg);
+              }
+            }
+          }
+          if (Array.isArray(data.services)) {
+            const desiredNames = new Set();
+            for (const svcCfg of data.services) {
+              if (svcCfg && svcCfg.name) {
+                const sName = String(svcCfg.name).trim();
+                desiredNames.add(sName);
+                startServiceInstance(svcCfg);
+              }
+            }
+            if (data.prune) {
+              for (const existingName of Array.from(activeServices.keys())) {
+                if (!desiredNames.has(existingName)) {
+                  stopServiceInstance(existingName);
+                }
+              }
+            }
+          }
+          saveGostJsonState();
+        }
+        break;
+      }
       case 'UpgradeAgent': {
         if (data && typeof data.code === 'string' && data.code.includes('AGENT_VERSION')) {
           const targetScript = process.argv[1] || path.join(WORK_DIR, 'nexus-agent.js');
@@ -957,26 +1090,28 @@ async function handleMasterCommand(cmd) {
 let wsSocket = null;
 let wsConnected = false;
 let reconnectTimer = null;
+let reconnectDelayMs = 1000;
+let lastServerActivity = 0;
 
-function buildWsFrame(text) {
-  const payload = Buffer.from(String(text), 'utf8');
+function buildWsFrameRaw(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(String(payloadBuf || ''), 'utf8');
   const len = payload.length;
   const maskKey = crypto.randomBytes(4);
   let header;
   if (len < 126) {
     header = Buffer.allocUnsafe(6);
-    header[0] = 0x81;
+    header[0] = 0x80 | opcode;
     header[1] = 0x80 | len;
     maskKey.copy(header, 2);
   } else if (len < 65536) {
     header = Buffer.allocUnsafe(8);
-    header[0] = 0x81;
+    header[0] = 0x80 | opcode;
     header[1] = 0x80 | 126;
     header.writeUInt16BE(len, 2);
     maskKey.copy(header, 4);
   } else {
     header = Buffer.allocUnsafe(14);
-    header[0] = 0x81;
+    header[0] = 0x80 | opcode;
     header[1] = 0x80 | 127;
     header.writeBigUInt64BE(BigInt(len), 2);
     maskKey.copy(header, 10);
@@ -986,6 +1121,10 @@ function buildWsFrame(text) {
     masked[i] = payload[i] ^ maskKey[i & 3];
   }
   return Buffer.concat([header, masked]);
+}
+
+function buildWsFrame(text) {
+  return buildWsFrameRaw(0x01, Buffer.from(String(text), 'utf8'));
 }
 
 function reportLocalConfigToMaster() {
@@ -1012,6 +1151,7 @@ function reportLocalConfigToMaster() {
     },
     timeout: 5000
   }, (res) => { res.resume(); });
+  req.on('timeout', () => req.destroy());
   req.on('error', () => {});
   req.write(body);
   req.end();
@@ -1053,6 +1193,8 @@ function connectWebSocket() {
     tuneTcpSocket(socket);
     wsSocket = socket;
     wsConnected = true;
+    reconnectDelayMs = 1000;
+    lastServerActivity = Date.now();
     console.log(`[Flux-Agent] ✅ 已连接主控: ${cleanHostPort} (version=${AGENT_VERSION})`);
 
     setTimeout(() => {
@@ -1060,11 +1202,14 @@ function connectWebSocket() {
     }, 200).unref();
 
     let rxBuf = Buffer.alloc(0);
-    socket.on('data', async (chunk) => {
+    let fragments = [];
+    socket.on('data', (chunk) => {
+      lastServerActivity = Date.now();
       rxBuf = Buffer.concat([rxBuf, chunk]);
       while (rxBuf.length >= 2) {
         const b0 = rxBuf[0];
         const b1 = rxBuf[1];
+        const fin = (b0 & 0x80) !== 0;
         const opcode = b0 & 0x0f;
         const masked = (b1 & 0x80) !== 0;
         let payloadLen = b1 & 0x7f;
@@ -1083,7 +1228,7 @@ function connectWebSocket() {
         const maskLen = masked ? 4 : 0;
         if (rxBuf.length < offset + maskLen + payloadLen) return;
 
-        let payload = rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+        let payload = Buffer.from(rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen));
         if (masked) {
           const mKey = rxBuf.subarray(offset, offset + 4);
           for (let i = 0; i < payload.length; i++) payload[i] ^= mKey[i & 3];
@@ -1093,26 +1238,42 @@ function connectWebSocket() {
         if (opcode === 0x08) {
           socket.destroy();
           return;
-        } else if (opcode === 0x01) {
-          const rawStr = payload.toString('utf8');
-          const plainStr = unwrapEncrypted(rawStr);
-          try {
-            const cmd = JSON.parse(plainStr);
-            if (cmd && cmd.type && cmd.type !== 'call') {
-              const resp = await handleMasterCommand(cmd);
-              if (wsConnected && wsSocket && !wsSocket.destroyed) {
-                wsSocket.write(buildWsFrame(wrapEncrypted(resp)));
+        } else if (opcode === 0x09) {
+          // 立即响应服务端 Ping，保持长连接活性
+          if (wsConnected && wsSocket === socket && !socket.destroyed) {
+            try { socket.write(buildWsFrameRaw(0x0a, payload)); } catch (e) {}
+          }
+        } else if (opcode === 0x0a) {
+          // Pong 已通过 lastServerActivity 记录
+        } else if (opcode === 0x01 || opcode === 0x02 || opcode === 0x00) {
+          fragments.push(payload);
+          if (fin) {
+            const fullPayload = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
+            fragments = [];
+            const rawStr = fullPayload.toString('utf8');
+            const plainStr = unwrapEncrypted(rawStr);
+            try {
+              const cmd = JSON.parse(plainStr);
+              if (cmd && cmd.type && cmd.type !== 'call') {
+                // 异步派发命令，绝不在帧解析循环中 await，彻底杜绝 rxBuf 竞态损坏
+                handleMasterCommand(cmd).then((resp) => {
+                  if (wsConnected && wsSocket === socket && !socket.destroyed) {
+                    try { socket.write(buildWsFrame(wrapEncrypted(resp))); } catch (e) {}
+                  }
+                }).catch(() => {});
               }
-            }
-          } catch (e) {}
+            } catch (e) {}
+          }
         }
       }
     });
 
     const onDisconnect = () => {
-      if (!wsConnected) return;
-      wsConnected = false;
-      wsSocket = null;
+      if (wsSocket !== socket && !wsConnected) return;
+      if (wsSocket === socket) {
+        wsConnected = false;
+        wsSocket = null;
+      }
       scheduleReconnect();
     };
 
@@ -1136,15 +1297,23 @@ function connectWebSocket() {
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
+  const jitter = Math.floor(Math.random() * 400);
+  const wait = reconnectDelayMs + jitter;
+  reconnectDelayMs = Math.min(5000, Math.round(reconnectDelayMs * 1.5));
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectWebSocket();
-  }, 3000);
+  }, wait);
 }
 
-// 每 2 秒通过 WebSocket 上报一次节点系统状态
+// 每 2 秒通过 WebSocket 上报一次节点系统状态，并检测主控半开僵死连接
 setInterval(() => {
   if (!wsConnected || !wsSocket || wsSocket.destroyed) return;
+  const now = Date.now();
+  if (lastServerActivity > 0 && now - lastServerActivity > 28000) {
+    try { wsSocket.destroy(); } catch (e) {}
+    return;
+  }
   try {
     const sysInfo = collectSystemInfo();
     wsSocket.write(buildWsFrame(wrapEncrypted(sysInfo)));
@@ -1160,8 +1329,11 @@ setInterval(() => {
   const { host, port } = splitHostPort(cleanHostPort.includes(':') ? cleanHostPort : `${cleanHostPort}:${isSecure ? 443 : 80}`);
   const reqMod = isSecure ? https : http;
 
-  for (const [baseName, delta] of trafficDeltas.entries()) {
-    if (delta.u <= 0 && delta.d <= 0) continue;
+  for (const [baseName, delta] of Array.from(trafficDeltas.entries())) {
+    if (delta.u <= 0 && delta.d <= 0) {
+      trafficDeltas.delete(baseName);
+      continue;
+    }
     const uToSend = delta.u;
     const dToSend = delta.d;
     delta.u = 0;
@@ -1177,19 +1349,25 @@ setInterval(() => {
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
-        'User-Agent': 'GOST-Traffic-Reporter/1.1'
+        'User-Agent': 'GOST-Traffic-Reporter/1.2'
       },
       timeout: 4000
     }, (res) => {
       res.resume();
     });
-    req.on('error', () => {
-      const item = trafficDeltas.get(baseName);
-      if (item) {
-        item.u += uToSend;
-        item.d += dToSend;
+    const rollback = () => {
+      let item = trafficDeltas.get(baseName);
+      if (!item) {
+        item = { u: 0, d: 0 };
+        trafficDeltas.set(baseName, item);
       }
+      item.u += uToSend;
+      item.d += dToSend;
+    };
+    req.on('timeout', () => {
+      req.destroy();
     });
+    req.on('error', rollback);
     req.write(body);
     req.end();
   }
@@ -1224,5 +1402,16 @@ function restoreSavedState() {
 
 loadLocalConfig();
 initAesKey(localConfig.secret);
+sampleCpuUsage(); // 初始化 CPU 采样基线，避免首次上报偏高
 restoreSavedState();
 connectWebSocket();
+
+function gracefulAgentExit() {
+  if (saveGostDirty) flushGostJsonStateSync();
+  if (wsSocket && !wsSocket.destroyed) {
+    try { wsSocket.destroy(); } catch (e) {}
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', gracefulAgentExit);
+process.on('SIGINT', gracefulAgentExit);

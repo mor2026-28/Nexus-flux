@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Nexus-Flux · 端口转发与加密隧道主控服务端 (Master Server)
- * Version: v1.1.0
+ * Version: v1.2.0
  */
 
 'use strict';
@@ -16,8 +16,8 @@ const net = require('net');
 const os = require('os');
 
 // ======================= 配置与全局变量 =======================
-const VERSION = '1.1.0';
-const PANEL_VERSION = 'v1.1.0';
+const VERSION = '1.2.0';
+const PANEL_VERSION = 'v1.2.0';
 const DATA_DIR = process.env.NEXUS_FLUX_DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'flux-db.json');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
@@ -26,6 +26,7 @@ const AGENT_SCRIPT_PATH = path.join(__dirname, 'agent', 'nexus-flux-agent.js');
 const NODE_INSTALL_SCRIPT_PATH = path.join(__dirname, 'node-install.sh');
 let cachedIndexHtml = null;
 let cachedIndexGzip = null;
+const staticFileCache = new Map();
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -324,9 +325,14 @@ class WsConnection {
     this.id = simpleUUID();
     this.meta = meta;
     this.isOpen = true;
+    this.lastActivity = Date.now();
     this.buffer = Buffer.alloc(0);
     this.fragments = [];
     this.fragmentOpcode = 0;
+    try {
+      if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
+      if (typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, 15000);
+    } catch (e) {}
 
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('close', () => this._onClose());
@@ -334,6 +340,7 @@ class WsConnection {
   }
 
   _onData(chunk) {
+    this.lastActivity = Date.now();
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 2) {
       const firstByte = this.buffer[0];
@@ -421,6 +428,10 @@ class WsConnection {
     this._sendFrame(0x01, Buffer.from(String(text), 'utf8'));
   }
 
+  sendPing() {
+    this._sendFrame(0x09, Buffer.alloc(0));
+  }
+
   close() {
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -451,6 +462,43 @@ function broadcastToAdmins(obj) {
   }
 }
 
+function failPendingRequestsForNode(nodeId, reason = '节点连接已断开') {
+  const numNodeId = Number(nodeId);
+  for (const [reqId, item] of Array.from(pendingRequests.entries())) {
+    if (item && Number(item.nodeId) === numNodeId) {
+      pendingRequests.delete(reqId);
+      item.resolve({ msg: reason, success: false, offline: true });
+    }
+  }
+}
+
+// 定期检测 WebSocket 僵尸/半开连接，10 秒心跳探活，28 秒无响应自动剔除离线，彻底杜绝操作卡死 8 秒超时
+const wsHeartbeatTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [, ws] of Array.from(nodeSessions.entries())) {
+    if (!ws || !ws.isOpen) continue;
+    const idle = now - (ws.lastActivity || 0);
+    if (idle > 28000) {
+      ws.close();
+    } else if (idle > 12000) {
+      ws.sendPing();
+    }
+  }
+  for (const ws of Array.from(adminSessions)) {
+    if (!ws || !ws.isOpen) {
+      adminSessions.delete(ws);
+      continue;
+    }
+    const idle = now - (ws.lastActivity || 0);
+    if (idle > 60000) {
+      ws.close();
+    } else if (idle > 25000) {
+      ws.sendPing();
+    }
+  }
+}, 10000);
+wsHeartbeatTimer.unref();
+
 function sendNodeCommand(nodeId, cmdType, data, timeoutMs = 8000) {
   const numNodeId = Number(nodeId);
   const ws = nodeSessions.get(numNodeId);
@@ -472,6 +520,7 @@ function sendNodeCommand(nodeId, cmdType, data, timeoutMs = 8000) {
     }, timeoutMs);
 
     pendingRequests.set(requestId, {
+      nodeId: numNodeId,
       resolve: (res) => {
         clearTimeout(timer);
         resolve(res);
@@ -760,47 +809,44 @@ function adoptNodeReportedConfig(node, gostConfig) {
   }
 }
 
+function supportsBatchSync(versionStr) {
+  const parts = String(versionStr || '').replace(/^v/i, '').split('.').map(Number);
+  if (parts.length < 2 || isNaN(parts[0]) || isNaN(parts[1])) return false;
+  return parts[0] > 1 || (parts[0] === 1 && parts[1] >= 2);
+}
+
 // ======================= 节点上线自动全量状态同步 =======================
 async function syncNodeDesiredState(nodeId) {
   const numNodeId = Number(nodeId);
-  const node = db.nodes.find(n => n.id === numNodeId);
-  if (!node) return;
+  const node = db.nodes.find(n => Number(n.id) === numNodeId);
+  const ws = nodeSessions.get(numNodeId);
+  if (!node || !ws || !ws.isOpen) return;
 
-  // 1. 同步节点协议屏蔽开关 (HTTP / TLS / SOCKS)
-  await sendNodeCommand(numNodeId, 'SetProtocol', {
+  const protocolCfg = {
     http: Number(node.http) || 0,
     tls: Number(node.tls) || 0,
     socks: Number(node.socks) || 0
-  });
+  };
 
-  // 2. 同步绑定在该入口节点上的限速器
   const inTunnels = db.tunnels.filter(t => Number(t.inNodeId) === numNodeId);
   const inTunnelIds = new Set(inTunnels.map(t => Number(t.id)));
   const nodeLimiters = db.speedLimits.filter(s => inTunnelIds.has(Number(s.tunnelId)) && Number(s.status) === 1);
-  for (const lim of nodeLimiters) {
-    const speedMB = GostBuilder.convertBitsToMBps(lim.speed);
-    const limData = GostBuilder.createLimiterData(lim.id, speedMB);
-    const res = await sendNodeCommand(numNodeId, 'UpdateLimiters', { limiter: String(lim.id), data: limData });
-    if (!res.success && String(res.msg).includes('not found')) {
-      await sendNodeCommand(numNodeId, 'AddLimiters', limData);
-    }
-  }
+  const limiterPayloads = nodeLimiters.map(lim => GostBuilder.createLimiterData(lim.id, GostBuilder.convertBitsToMBps(lim.speed)));
 
-  // 3. 同步所有以该节点为出口节点的隧道转发远端服务 (_tls)
+  const chainsPayloads = [];
+  const servicesPayloads = [];
+
+  // 出口隧道远端服务 (_tls)
   const outTunnels = db.tunnels.filter(t => Number(t.type) === 2 && Number(t.outNodeId) === numNodeId && Number(t.status) === 1);
   for (const tunnel of outTunnels) {
     const forwards = db.forwards.filter(f => Number(f.tunnelId) === Number(tunnel.id) && Number(f.status) === 1);
     for (const fwd of forwards) {
       const serviceName = GostBuilder.buildServiceName(fwd.id, 1, 0);
-      const remoteSvc = GostBuilder.createRemoteService(serviceName, fwd.outPort, fwd.remoteAddr, tunnel.protocol || 'tls', fwd.strategy, fwd.interfaceName);
-      const res = await sendNodeCommand(numNodeId, 'UpdateService', remoteSvc);
-      if (!res.success && String(res.msg).includes('not found')) {
-        await sendNodeCommand(numNodeId, 'AddService', remoteSvc);
-      }
+      servicesPayloads.push(...GostBuilder.createRemoteService(serviceName, fwd.outPort, fwd.remoteAddr, tunnel.protocol || 'tls', fwd.strategy, fwd.interfaceName));
     }
   }
 
-  // 4. 同步所有以该节点为入口节点的转发链 (_chains) 与主服务 (_tcp, _udp)
+  // 入口隧道链 (_chains) 与主服务 (_tcp, _udp)
   for (const tunnel of inTunnels) {
     if (Number(tunnel.status) !== 1) continue;
     const forwards = db.forwards.filter(f => Number(f.tunnelId) === Number(tunnel.id) && Number(f.status) === 1);
@@ -809,22 +855,38 @@ async function syncNodeDesiredState(nodeId) {
       if (Number(tunnel.type) === 2) {
         const outIp = tunnel.outIp || '';
         const remoteChainAddr = outIp.includes(':') && !outIp.startsWith('[') ? `[${outIp}]:${fwd.outPort}` : `${outIp}:${fwd.outPort}`;
-        const chainData = GostBuilder.createChainData(serviceName, remoteChainAddr, tunnel.protocol || 'tls', tunnel.interfaceName);
-        const cRes = await sendNodeCommand(numNodeId, 'UpdateChains', { chain: `${serviceName}_chains`, data: chainData });
-        if (!cRes.success && String(cRes.msg).includes('not found')) {
-          await sendNodeCommand(numNodeId, 'AddChains', chainData);
-        }
+        chainsPayloads.push(GostBuilder.createChainData(serviceName, remoteChainAddr, tunnel.protocol || 'tls', tunnel.interfaceName));
       }
-
       const limiterId = fwd.speedId || getDefaultTunnelSpeedId(tunnel.id);
       const mainInterface = Number(tunnel.type) !== 2 ? fwd.interfaceName : '';
-      const svcPair = GostBuilder.createServicePair(serviceName, fwd.inPort, limiterId, fwd.remoteAddr, tunnel.type, tunnel, fwd.strategy, mainInterface);
-      const sRes = await sendNodeCommand(numNodeId, 'UpdateService', svcPair);
-      if (!sRes.success && String(sRes.msg).includes('not found')) {
-        await sendNodeCommand(numNodeId, 'AddService', svcPair);
-      }
+      servicesPayloads.push(...GostBuilder.createServicePair(serviceName, fwd.inPort, limiterId, fwd.remoteAddr, tunnel.type, tunnel, fwd.strategy, mainInterface));
     }
   }
+
+  // v1.2.0+ 节点使用单次 SyncAll 批量原子下发（1 个 RTT 完成全部规则同步）
+  if (supportsBatchSync(ws.meta.version || node.version)) {
+    const batchRes = await sendNodeCommand(numNodeId, 'SyncAll', {
+      protocol: protocolCfg,
+      limiters: limiterPayloads,
+      chains: chainsPayloads,
+      services: servicesPayloads,
+      prune: true
+    }, 8000);
+    if (batchRes && batchRes.success) return;
+  }
+
+  // 兼容旧版节点 (< v1.2.0)：并行批量下发
+  const tasks = [sendNodeCommand(numNodeId, 'SetProtocol', protocolCfg, 5000)];
+  for (const limData of limiterPayloads) {
+    tasks.push(sendNodeCommand(numNodeId, 'UpdateLimiters', { limiter: String(limData.name), data: limData }, 5000));
+  }
+  for (const chainData of chainsPayloads) {
+    tasks.push(sendNodeCommand(numNodeId, 'UpdateChains', { chain: chainData.name, data: chainData }, 5000));
+  }
+  if (servicesPayloads.length > 0) {
+    tasks.push(sendNodeCommand(numNodeId, 'UpdateService', servicesPayloads, 6000));
+  }
+  await Promise.allSettled(tasks);
 }
 
 function getDefaultTunnelSpeedId(tunnelId) {
@@ -832,37 +894,42 @@ function getDefaultTunnelSpeedId(tunnelId) {
   return rule ? rule.id : null;
 }
 
-// ======================= 下发单条转发至 GOST / Light Agent =======================
+// ======================= 下发单条转发至节点 Agent =======================
 async function deployForwardToNodes(forward, tunnel) {
   const serviceName = GostBuilder.buildServiceName(forward.id, 1, 0);
   const limiterId = forward.speedId !== undefined && forward.speedId !== null
     ? forward.speedId
     : getDefaultTunnelSpeedId(tunnel.id);
 
-  // 如果是隧道转发 (type === 2)，先在入口建 Chain，出口建 RemoteService
+  // 如果是隧道转发 (type === 2)，并行在入口建 Chain 与出口建 RemoteService
   if (Number(tunnel.type) === 2) {
     const outIp = tunnel.outIp || '';
     const remoteChainAddr = outIp.includes(':') && !outIp.startsWith('[') ? `[${outIp}]:${forward.outPort}` : `${outIp}:${forward.outPort}`;
     const chainData = GostBuilder.createChainData(serviceName, remoteChainAddr, tunnel.protocol || 'tls', tunnel.interfaceName);
-
-    let chainRes = await sendNodeCommand(tunnel.inNodeId, 'UpdateChains', { chain: `${serviceName}_chains`, data: chainData });
-    if (!chainRes.offline && !chainRes.success && String(chainRes.msg).includes('not found')) {
-      chainRes = await sendNodeCommand(tunnel.inNodeId, 'AddChains', chainData);
-    }
-
     const remoteSvc = GostBuilder.createRemoteService(serviceName, forward.outPort, forward.remoteAddr, tunnel.protocol || 'tls', forward.strategy, forward.interfaceName);
-    let remoteRes = await sendNodeCommand(tunnel.outNodeId, 'UpdateService', remoteSvc);
-    if (!remoteRes.offline && !remoteRes.success && String(remoteRes.msg).includes('not found')) {
-      remoteRes = await sendNodeCommand(tunnel.outNodeId, 'AddService', remoteSvc);
-    }
+
+    await Promise.all([
+      (async () => {
+        let chainRes = await sendNodeCommand(tunnel.inNodeId, 'UpdateChains', { chain: `${serviceName}_chains`, data: chainData }, 6000);
+        if (!chainRes.offline && !chainRes.success && String(chainRes.msg).includes('not found')) {
+          await sendNodeCommand(tunnel.inNodeId, 'AddChains', chainData, 6000);
+        }
+      })(),
+      (async () => {
+        let remoteRes = await sendNodeCommand(tunnel.outNodeId, 'UpdateService', remoteSvc, 6000);
+        if (!remoteRes.offline && !remoteRes.success && String(remoteRes.msg).includes('not found')) {
+          await sendNodeCommand(tunnel.outNodeId, 'AddService', remoteSvc, 6000);
+        }
+      })()
+    ]);
   }
 
   // 在入口节点创建或更新主服务 (_tcp, _udp)
   const mainInterface = Number(tunnel.type) !== 2 ? forward.interfaceName : '';
   const svcPair = GostBuilder.createServicePair(serviceName, forward.inPort, limiterId, forward.remoteAddr, tunnel.type, tunnel, forward.strategy, mainInterface);
-  let mainRes = await sendNodeCommand(tunnel.inNodeId, 'UpdateService', svcPair);
+  let mainRes = await sendNodeCommand(tunnel.inNodeId, 'UpdateService', svcPair, 6000);
   if (!mainRes.offline && !mainRes.success && String(mainRes.msg).includes('not found')) {
-    mainRes = await sendNodeCommand(tunnel.inNodeId, 'AddService', svcPair);
+    mainRes = await sendNodeCommand(tunnel.inNodeId, 'AddService', svcPair, 6000);
   }
   return mainRes;
 }
@@ -870,13 +937,16 @@ async function deployForwardToNodes(forward, tunnel) {
 async function removeForwardFromNodes(forward, tunnel) {
   if (!tunnel) return;
   const serviceName = GostBuilder.buildServiceName(forward.id, 1, 0);
-  await sendNodeCommand(tunnel.inNodeId, 'DeleteService', { services: [`${serviceName}_tcp`, `${serviceName}_udp`] });
+  const tasks = [
+    sendNodeCommand(tunnel.inNodeId, 'DeleteService', { services: [`${serviceName}_tcp`, `${serviceName}_udp`] }, 5000)
+  ];
   if (Number(tunnel.type) === 2) {
-    await sendNodeCommand(tunnel.inNodeId, 'DeleteChains', { chain: `${serviceName}_chains` });
+    tasks.push(sendNodeCommand(tunnel.inNodeId, 'DeleteChains', { chain: `${serviceName}_chains` }, 5000));
     if (tunnel.outNodeId) {
-      await sendNodeCommand(tunnel.outNodeId, 'DeleteService', { services: [`${serviceName}_tls`] });
+      tasks.push(sendNodeCommand(tunnel.outNodeId, 'DeleteService', { services: [`${serviceName}_tls`] }, 5000));
     }
   }
+  await Promise.allSettled(tasks);
 }
 
 // ======================= 端口分配算法 =======================
@@ -1176,22 +1246,38 @@ async function handleHttpRequest(req, res) {
     return;
   }
 
-  // 节点一键安装脚本下发端点
-  if (pathname === '/node-install.sh') {
-    if (fs.existsSync(NODE_INSTALL_SCRIPT_PATH)) {
-      sendText(res, 200, fs.readFileSync(NODE_INSTALL_SCRIPT_PATH, 'utf8'), 'text/x-shellscript; charset=utf-8');
+  // 节点一键安装脚本与被控程序下发端点（带 mtime 内存缓存 + Gzip 加速）
+  if (pathname === '/node-install.sh' || pathname === '/agent/nexus-flux-agent.js') {
+    const targetPath = pathname === '/node-install.sh' ? NODE_INSTALL_SCRIPT_PATH : AGENT_SCRIPT_PATH;
+    const contentType = pathname === '/node-install.sh'
+      ? 'text/x-shellscript; charset=utf-8'
+      : 'application/javascript; charset=utf-8';
+    if (fs.existsSync(targetPath)) {
+      const stat = fs.statSync(targetPath);
+      let cached = staticFileCache.get(targetPath);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+        const text = fs.readFileSync(targetPath, 'utf8');
+        cached = {
+          mtimeMs: stat.mtimeMs,
+          text,
+          gzip: zlib.gzipSync(Buffer.from(text, 'utf8'))
+        };
+        staticFileCache.set(targetPath, cached);
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (acceptEnc.includes('gzip') && cached.gzip) {
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Encoding': 'gzip',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-cache'
+        });
+        res.end(cached.gzip);
+      } else {
+        sendText(res, 200, cached.text, contentType);
+      }
     } else {
-      sendText(res, 404, '#!/bin/bash\necho "node-install.sh not found"\nexit 1\n');
-    }
-    return;
-  }
-
-  // 轻量原生被控脚本下发端点
-  if (pathname === '/agent/nexus-flux-agent.js') {
-    if (fs.existsSync(AGENT_SCRIPT_PATH)) {
-      sendText(res, 200, fs.readFileSync(AGENT_SCRIPT_PATH, 'utf8'), 'application/javascript; charset=utf-8');
-    } else {
-      sendText(res, 404, '// agent script not found');
+      sendText(res, 404, pathname === '/node-install.sh' ? '#!/bin/bash\necho "node-install.sh not found"\nexit 1\n' : '// agent script not found');
     }
     return;
   }
@@ -1334,6 +1420,84 @@ async function handleHttpRequest(req, res) {
       return;
     }
 
+    // ---- 前端聚合初始化接口（单次请求获取全量状态，取代 6 路并发轮询） ----
+    if (subPath === '/bootstrap') {
+      const mem = process.memoryUsage();
+      const tunnelMap = new Map(db.tunnels.map(t => [Number(t.id), t]));
+      const limitMap = new Map(db.speedLimits.map(l => [Number(l.id), l]));
+      const forwardsList = db.forwards
+        .slice()
+        .sort((a, b) => (Number(a.inx) || 0) - (Number(b.inx) || 0) || (b.createdTime - a.createdTime))
+        .map(f => {
+          const t = tunnelMap.get(Number(f.tunnelId));
+          const lim = f.speedId ? limitMap.get(Number(f.speedId)) : null;
+          return Object.assign({}, f, {
+            tunnelName: t ? t.name : '未知隧道',
+            inIp: t ? t.inIp : '',
+            outIp: t ? t.outIp : '',
+            type: t ? t.type : 1,
+            flow: t ? (Number(t.flow) || 1) : 1,
+            protocol: t ? t.protocol : 'tls',
+            speedName: lim ? `${lim.name} (${lim.speed} Mbps)` : ''
+          });
+        });
+
+      let totalUpSpeed = 0;
+      let totalDownSpeed = 0;
+      for (const [, tele] of nodeTelemetryCache.entries()) {
+        totalUpSpeed += tele.uploadSpeed || 0;
+        totalDownSpeed += tele.downloadSpeed || 0;
+      }
+
+      const nodesList = db.nodes.map(n => {
+        const tele = nodeTelemetryCache.get(Number(n.id)) || null;
+        return Object.assign({}, n, {
+          secret: undefined,
+          status: nodeSessions.has(Number(n.id)) ? 1 : 0,
+          systemInfo: tele
+        });
+      });
+
+      sendJson(res, 200, R.okData({
+        configs: db.configs,
+        dashboard: {
+          userInfo: {
+            id: 1,
+            user: db.admin.user,
+            flow: 999999,
+            inFlow: db.admin.inFlow || 0,
+            outFlow: db.admin.outFlow || 0,
+            num: 999999
+          },
+          nodeSummary: {
+            total: db.nodes.length,
+            online: nodeSessions.size,
+            offline: Math.max(0, db.nodes.length - nodeSessions.size),
+            totalUpSpeed,
+            totalDownSpeed
+          },
+          tunnelSummary: {
+            total: db.tunnels.length,
+            portForwards: db.tunnels.filter(t => Number(t.type) === 1).length,
+            tunnelForwards: db.tunnels.filter(t => Number(t.type) === 2).length
+          },
+          systemMemory: {
+            rssMB: Number((mem.rss / 1048576).toFixed(1)),
+            heapMB: Number((mem.heapUsed / 1048576).toFixed(1)),
+            hostFreeMB: Math.round(os.freemem() / 1048576),
+            hostTotalMB: Math.round(os.totalmem() / 1048576)
+          },
+          forwards: forwardsList,
+          statisticsFlows: db.statisticsFlows.slice(-24)
+        },
+        nodes: nodesList,
+        tunnels: db.tunnels,
+        forwards: forwardsList,
+        speedLimits: db.speedLimits
+      }));
+      return;
+    }
+
     // ---- 仪表板与管理员资料 ----
     if (subPath === '/user/package') {
       const mem = process.memoryUsage();
@@ -1344,6 +1508,7 @@ async function handleHttpRequest(req, res) {
           inIp: t ? t.inIp : '',
           outIp: t ? t.outIp : '',
           type: t ? t.type : 1,
+          flow: t ? (Number(t.flow) || 1) : 1,
           protocol: t ? t.protocol : 'tls'
         });
       });
@@ -1503,6 +1668,7 @@ async function handleHttpRequest(req, res) {
         }
       }
 
+      const oldServerIp = node.serverIp;
       node.name = String(bodyObj.name || node.name).trim();
       node.serverIp = String(bodyObj.serverIp || node.serverIp).trim();
       node.ip = String(bodyObj.ip || node.serverIp).trim();
@@ -1514,12 +1680,24 @@ async function handleHttpRequest(req, res) {
       node.updatedTime = Date.now();
 
       // 联动更新关联隧道的入口 IP 和出口 IP
+      const affectedInNodeIds = new Set();
       db.tunnels.forEach(t => {
         if (Number(t.inNodeId) === id) t.inIp = node.ip;
-        if (Number(t.outNodeId) === id) t.outIp = node.serverIp;
+        if (Number(t.outNodeId) === id) {
+          t.outIp = node.serverIp;
+          if (Number(t.type) === 2 && oldServerIp !== node.serverIp) {
+            affectedInNodeIds.add(Number(t.inNodeId));
+          }
+        }
       });
 
       saveDbSync();
+      // 若出口节点服务器 IP 变更，后台异步重下发受影响的入口隧道链
+      for (const inNid of affectedInNodeIds) {
+        if (nodeSessions.has(inNid)) {
+          syncNodeDesiredState(inNid).catch(() => {});
+        }
+      }
       sendJson(res, 200, R.ok('节点更新成功'));
       return;
     }
@@ -1536,8 +1714,12 @@ async function handleHttpRequest(req, res) {
         sendJson(res, 200, R.err(`该节点还有 ${inUseOut} 个隧道作为出口节点在使用，请先删除相关隧道`));
         return;
       }
+      failPendingRequestsForNode(id, '节点已删除');
       const ws = nodeSessions.get(id);
-      if (ws) ws.close();
+      if (ws) {
+        ws.onClose = null;
+        ws.close();
+      }
       nodeSessions.delete(id);
       nodeTelemetryCache.delete(id);
       db.nodes = db.nodes.filter(n => Number(n.id) !== id);
@@ -1555,7 +1737,7 @@ async function handleHttpRequest(req, res) {
       }
       const rawHost = (db.configs.ip || req.headers.host || '127.0.0.1:6366').trim();
       const cleanAddr = rawHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-      const installCmd = `curl -fsSL http://${cleanAddr}/node-install.sh -o ./node-install.sh && chmod +x ./node-install.sh && ./node-install.sh -a ${cleanAddr} -s ${node.secret}`;
+      const installCmd = `curl -fsSL --connect-timeout 10 --retry 2 http://${cleanAddr}/node-install.sh -o ./node-install.sh && chmod +x ./node-install.sh && ./node-install.sh -a ${cleanAddr} -s ${node.secret}`;
       sendJson(res, 200, R.okData({
         defaultCommand: installCmd,
         lightCommand: installCmd,
@@ -1568,19 +1750,19 @@ async function handleHttpRequest(req, res) {
     if (subPath === '/node/sync-all') {
       const onlineIds = Array.from(nodeSessions.keys());
       let syncedNodes = 0;
-      for (const nId of onlineIds) {
+      await Promise.allSettled(onlineIds.map(async (nId) => {
         try {
           await syncNodeDesiredState(nId);
           syncedNodes++;
         } catch (e) {}
-      }
+      }));
       sendJson(res, 200, R.okData({
         onlineNodes: onlineIds.length,
         syncedNodes,
         totalTunnels: db.tunnels.length,
         totalForwards: db.forwards.length,
         version: PANEL_VERSION
-      }, `已向 ${syncedNodes} 台在线节点全量重新下发并校准 ${db.forwards.length} 条转发规则`));
+      }, `已向 ${syncedNodes} 台在线节点并行全量重新下发并校准 ${db.forwards.length} 条转发规则`));
       return;
     }
 
@@ -1596,29 +1778,31 @@ async function handleHttpRequest(req, res) {
 
       let upgradedCount = 0;
       let syncedCount = 0;
-      for (const nId of onlineIds) {
+      await Promise.allSettled(onlineIds.map(async (nId) => {
         try {
           const upRes = await sendNodeCommand(nId, 'UpgradeAgent', {
             code: agentCode,
             version: VERSION,
             noRestart
-          }, 6000);
+          }, 8000);
           if (upRes && upRes.success) {
             upgradedCount++;
             const nodeObj = db.nodes.find(n => Number(n.id) === Number(nId));
             if (nodeObj) nodeObj.version = VERSION;
           }
-          await syncNodeDesiredState(nId);
-          syncedCount++;
+          if (noRestart) {
+            await syncNodeDesiredState(nId);
+            syncedCount++;
+          }
         } catch (e) {}
-      }
+      }));
       saveDbSync();
       sendJson(res, 200, R.okData({
         onlineNodes: onlineIds.length,
         upgradedCount,
         syncedCount,
         version: VERSION
-      }, `已完成 ${upgradedCount}/${onlineIds.length} 台在线节点被控热升级 (v${VERSION}) 并全量重下发规则`));
+      }, `已完成 ${upgradedCount}/${onlineIds.length} 台在线节点被控热升级 (v${VERSION})`));
       return;
     }
 
@@ -1718,10 +1902,10 @@ async function handleHttpRequest(req, res) {
       }
 
       const needSyncForwards = (
-        tunnel.tcpListenAddr !== bodyObj.tcpListenAddr ||
-        tunnel.udpListenAddr !== bodyObj.udpListenAddr ||
-        tunnel.protocol !== bodyObj.protocol ||
-        tunnel.interfaceName !== bodyObj.interfaceName
+        (bodyObj.tcpListenAddr !== undefined && tunnel.tcpListenAddr !== String(bodyObj.tcpListenAddr).trim()) ||
+        (bodyObj.udpListenAddr !== undefined && tunnel.udpListenAddr !== String(bodyObj.udpListenAddr).trim()) ||
+        (bodyObj.protocol !== undefined && tunnel.protocol !== bodyObj.protocol) ||
+        (bodyObj.interfaceName !== undefined && tunnel.interfaceName !== String(bodyObj.interfaceName || '').trim())
       );
 
       tunnel.name = name;
@@ -1737,9 +1921,7 @@ async function handleHttpRequest(req, res) {
 
       if (needSyncForwards) {
         const relatedForwards = db.forwards.filter(f => Number(f.tunnelId) === id && Number(f.status) === 1);
-        for (const fwd of relatedForwards) {
-          await deployForwardToNodes(fwd, tunnel);
-        }
+        await Promise.allSettled(relatedForwards.map(fwd => deployForwardToNodes(fwd, tunnel)));
       }
       sendJson(res, 200, R.ok('隧道更新成功'));
       return;
@@ -1753,6 +1935,7 @@ async function handleHttpRequest(req, res) {
         return;
       }
       db.tunnels = db.tunnels.filter(t => Number(t.id) !== id);
+      db.speedLimits = db.speedLimits.filter(sl => Number(sl.tunnelId) !== id);
       saveDbSync();
       sendJson(res, 200, R.ok('隧道删除成功'));
       return;
@@ -1808,6 +1991,7 @@ async function handleHttpRequest(req, res) {
             inIp: t ? t.inIp : '',
             outIp: t ? t.outIp : '',
             type: t ? t.type : 1,
+            flow: t ? (Number(t.flow) || 1) : 1,
             protocol: t ? t.protocol : 'tls',
             speedName: lim ? `${lim.name} (${lim.speed} Mbps)` : ''
           });
@@ -2145,11 +2329,18 @@ async function handleHttpRequest(req, res) {
       if (tunnel) {
         await sendNodeCommand(tunnel.inNodeId, 'DeleteLimiters', { limiter: String(rule.id) });
       }
+      const affectedForwards = [];
       db.forwards.forEach(f => {
-        if (Number(f.speedId) === id) f.speedId = null;
+        if (Number(f.speedId) === id) {
+          f.speedId = null;
+          affectedForwards.push(f);
+        }
       });
       db.speedLimits = db.speedLimits.filter(s => Number(s.id) !== id);
       saveDbSync();
+      if (tunnel && affectedForwards.length > 0 && nodeSessions.has(Number(tunnel.inNodeId))) {
+        Promise.allSettled(affectedForwards.filter(f => Number(f.status) === 1).map(f => deployForwardToNodes(f, tunnel))).catch(() => {});
+      }
       sendJson(res, 200, R.ok('限速规则删除成功'));
       return;
     }
@@ -2417,9 +2608,6 @@ function handleWsUpgrade(req, socket, head) {
   if (node) {
     node.status = 1;
     if (wsMeta.version) node.version = wsMeta.version;
-    if (!isNaN(wsMeta.http)) node.http = wsMeta.http;
-    if (!isNaN(wsMeta.tls)) node.tls = wsMeta.tls;
-    if (!isNaN(wsMeta.socks)) node.socks = wsMeta.socks;
     node.updatedTime = Date.now();
     markDirty();
   }
@@ -2491,6 +2679,7 @@ function handleWsUpgrade(req, socket, head) {
   ws.onClose = () => {
     if (nodeSessions.get(nodeId) === ws) {
       nodeSessions.delete(nodeId);
+      failPendingRequestsForNode(nodeId, '节点连接已断开');
       const n = db.nodes.find(x => Number(x.id) === nodeId);
       if (n) {
         n.status = 0;
